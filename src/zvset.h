@@ -123,6 +123,10 @@ int zvParseScoreBound(const char *str, size_t len, zvScoreBound *bound);
 /* Parse "v0#v1#..." into out (ZVSET_MAX_DIMENSIONS values). Returns the
  * number of components, or 0 on error. */
 int zvScoreParseInto(const char *str, size_t len, double *out);
+/* True if the component has hex-float form ("0x.."/"0X.." with an optional
+ * sign). Upstream valkey_strtod_n() accepts these via a libc strtod
+ * fallback (for 9.0 ZSET compatibility); vector scores reject them. */
+int zvComponentIsHex(const char *s, size_t len);
 
 /* Byte successor with carry (encoded-prefix space only, never decoded).
  * Returns NULL when the input is all 0xFF (unreachable for encoded

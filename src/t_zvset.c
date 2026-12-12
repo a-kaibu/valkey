@@ -1253,7 +1253,7 @@ static int zvQueryParseBound(const char *str, size_t len, int is_min, uint64_t *
         len--;
     }
     double v;
-    if (!string2d(str, len, &v)) return C_ERR;
+    if (zvComponentIsHex(str, len) || !string2d(str, len, &v)) return C_ERR;
     *val = ntohu64(zvScoreToSortable(v));
     return C_OK;
 }

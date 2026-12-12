@@ -54,6 +54,11 @@ static inline int zvParseSmallInteger(const char *s, size_t len, double *out) {
     return 1;
 }
 
+int zvComponentIsHex(const char *s, size_t len) {
+    size_t i = (len > 0 && (s[0] == '+' || s[0] == '-')) ? 1 : 0;
+    return len - i >= 2 && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X');
+}
+
 /* Parse "v0#v1#...#vn" into out (room for ZVSET_MAX_DIMENSIONS values).
  * Returns the number of components, or 0 on any error: empty string or
  * component, more than ZVSET_MAX_DIMENSIONS components, NaN or an invalid
@@ -66,7 +71,8 @@ int zvScoreParseInto(const char *str, size_t len, double *out) {
         if (i < len && str[i] != '#') continue;
         double v;
         if (i == start || count == ZVSET_MAX_DIMENSIONS) return 0;
-        if (!zvParseSmallInteger(str + start, i - start, &v) && (!string2d(str + start, i - start, &v) || isnan(v)))
+        if (!zvParseSmallInteger(str + start, i - start, &v) &&
+            (zvComponentIsHex(str + start, i - start) || !string2d(str + start, i - start, &v) || isnan(v)))
             return 0;
         out[count++] = v == 0.0 ? 0.0 : v;
         start = i + 1;
