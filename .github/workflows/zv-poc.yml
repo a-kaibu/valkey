@@ -27,6 +27,10 @@ on:
         description: 'Base ref for the A/B server-CPU comparison (default: previous commit)'
         required: false
         default: ''
+      zset_base:
+        description: 'Base ref for the existing-ZSET regression comparison (default: merge-base with origin/unstable)'
+        required: false
+        default: ''
       bench:
         description: 'Benchmark set (basic or all scripts)'
         required: false
@@ -193,7 +197,17 @@ jobs:
         id: base
         run: |
           sudo apt-get install -y tcl8.6 valgrind
-          base="$(git rev-parse origin/base-9.2.0-rc1)"
+          base="${{ github.event.inputs.zset_base }}"
+          # The regression baseline must be the upstream commit merged into
+          # this branch. Comparing with the original PoC base would attribute
+          # unrelated upstream performance changes to ZV.
+          if [ -z "$base" ] && git rev-parse --verify --quiet origin/unstable^{commit} >/dev/null; then
+            base="$(git merge-base HEAD origin/unstable)"
+          fi
+          # Pre-merge history did not contain origin/unstable; keep the old
+          # fallback so those commits can still be benchmarked.
+          if [ -z "$base" ]; then base="$(git rev-parse origin/base-9.2.0-rc1)"; fi
+          echo "base=$base"
           echo "sha=$base" >> "$GITHUB_OUTPUT"
           # One make in src/: the top-level Makefile would run one sub-make
           # per goal in parallel and race.

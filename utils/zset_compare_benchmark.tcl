@@ -98,6 +98,13 @@ foreach kind $opt(kinds) {
         for {set i 0} {$i < $count} {incr i} {lappend adds [list ${P}ADD $key [score $i] [member $i]]}
         set label "$kind-$size"
         measure_payload $fd $label-add-new [string tolower ${P}add] $adds $r [list [list DEL $key]]
+        # Memory footprint of the identical logical dataset. These rows are
+        # metadata, not command timings; keep them out of callgrind runs,
+        # whose dump positions are mapped from timing-row order.
+        if {!$::opt(callgrind)} {
+            set memusage [check [zvbench::req $fd MEMORY USAGE $key SAMPLES 0]]
+            puts [join [list memory-$kind-$size $memusage $memusage $memusage 0 1 1] \t]
+        }
         # Snapshot for destructive cases and a half-overlapping set for setops.
         check [zvbench::req $fd COPY $key $src]
         set others {}

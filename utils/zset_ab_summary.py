@@ -24,6 +24,19 @@ def load_times(pattern):
             if line.startswith("#") or line.startswith("case"):
                 continue
             f = line.rstrip("\n").split("\t")
+            if f[0].startswith("memory-"):
+                continue
+            runs.setdefault(f[0], []).append(float(f[1]))
+    return {k: statistics.median(v) for k, v in runs.items()}
+
+
+def load_memory(pattern):
+    runs = {}
+    for path in sorted(glob.glob(pattern)):
+        for line in open(path):
+            if not line.startswith("memory-"):
+                continue
+            f = line.rstrip("\n").split("\t")
             runs.setdefault(f[0], []).append(float(f[1]))
     return {k: statistics.median(v) for k, v in runs.items()}
 
@@ -64,7 +77,7 @@ def main():
     print("Instructions: callgrind instruction count of each case's commands (N=3000).")
     print("`small` = listpack (64 members), `large` = btree.")
     print()
-    print("| case | base us | head us | time ratio | base Mi | head Mi | instr. diff |")
+    print("| case | base us | head us | time ratio | base M instr. | head M instr. | instr. diff |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     ratios, ir_base_total, ir_head_total = [], 0, 0
     for c in cases:
@@ -84,6 +97,19 @@ def main():
     if ir_base_total:
         print(f"Instructions: total head vs base **{100.0 * (ir_head_total / ir_base_total - 1):+.3f}%**.")
 
+    base_m = load_memory(os.path.join(d, "time-base-*.tsv"))
+    head_m = load_memory(os.path.join(d, "time-head-*.tsv"))
+    mem_cases = [c for c in base_m if c in head_m]
+    if mem_cases:
+        print()
+        print("### ZSET memory usage for identical datasets")
+        print()
+        print("| case | base bytes | head bytes | head/base |")
+        print("|---|---:|---:|---:|")
+        for c in mem_cases:
+            b, h = base_m[c], head_m[c]
+            print(f"| {c} | {b:.0f} | {h:.0f} | {h / b:.3f}x |")
+
     zv = load_times(os.path.join(d, "zv-head-*.tsv"))
     pairs = [(c[2:], zv[c], zv["zv-" + c[2:]]) for c in zv if c.startswith("z-") and "zv-" + c[2:] in zv]
     if pairs:
@@ -96,6 +122,22 @@ def main():
             print(f"| {c} | {z:.3f} | {v:.3f} | {z / v:.2f}x |")
         print()
         print(f"Geometric mean ZV speedup over ZSET: **{geomean([z / v for _, z, v in pairs]):.3f}x**.")
+
+    zv_m = load_memory(os.path.join(d, "zv-head-*.tsv"))
+    mem_pairs = []
+    for c in zv_m:
+        prefix = "memory-z-"
+        zv_label = "memory-zv-" + c[len(prefix):]
+        if c.startswith(prefix) and zv_label in zv_m:
+            mem_pairs.append((c[len(prefix):], zv_m[c], zv_m[zv_label]))
+    if mem_pairs:
+        print()
+        print("### ZV (1 dimension) vs ZSET memory usage on this branch")
+        print()
+        print("| case | ZSET bytes | ZV bytes | ZV/ZSET |")
+        print("|---|---:|---:|---:|")
+        for c, z, v in mem_pairs:
+            print(f"| {c} | {z:.0f} | {v:.0f} | {v / z:.3f}x |")
 
 
 if __name__ == "__main__":

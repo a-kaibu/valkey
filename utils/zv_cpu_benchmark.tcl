@@ -145,6 +145,9 @@ measure $fd score [list ZVSCORE $prefix:0 [zvbench::member 0]] 1000 $opt(repeats
 set members {}
 for {set m 0} {$m < 10} {incr m} {lappend members [zvbench::member $m]}
 measure $fd mscore-10 [list ZVMSCORE $prefix:0 {*}$members] 1000 $opt(repeats)
+set members {}
+for {set m 0} {$m < 64} {incr m} {lappend members [zvbench::member $m]}
+measure $fd mscore-64 [list ZVMSCORE $prefix:0 {*}$members] 200 $opt(repeats)
 set delta [join [lrepeat $opt(dims) 0] #]
 measure $fd incrby-zero [list ZVINCRBY $prefix:0 $delta [zvbench::member 0]] 1000 $opt(repeats)
 set vec [zvbench::genvec 0 $opt(dims) 0 rand_uniform]
