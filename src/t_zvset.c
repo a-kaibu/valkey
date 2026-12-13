@@ -14,72 +14,34 @@
 
 #include <strings.h>
 
-/* Members up to this length are emitted in the same protocol chunk as
- * their score; longer ones are appended separately. */
-#define ZV_REPLY_INLINE_MEMBER 512
-/* Room for "*2\r\n", two bulk headers, an inline member and a score. */
-#define ZV_REPLY_CHUNK (4 + 2 * 24 + ZV_REPLY_INLINE_MEMBER + ZVSET_SCORE_BUFLEN + 4)
-
-/* Write the bulk string header "$<len>\r\n" at p. Returns its length. */
-static size_t zvWriteBulkHeader(char *p, size_t len) {
-    size_t n = 1;
-    p[0] = '$';
-    n += (size_t)ull2string(p + 1, 21, len);
-    p[n++] = '\r';
-    p[n++] = '\n';
-    return n;
-}
-
-/* Write buf[0..len) as a complete bulk string at p. Returns its length. */
-static size_t zvWriteBulk(char *p, const char *buf, size_t len) {
-    size_t n = zvWriteBulkHeader(p, len);
-    memcpy(p + n, buf, len);
-    n += len;
-    p[n++] = '\r';
-    p[n++] = '\n';
-    return n;
-}
-
-/* Reply with a packed item's vector score as one protocol chunk. */
-static void addReplyZvScore(client *c, const_sds item) {
+/* Reply with a packed item's vector score. The write-prepared bulk helper
+ * shares the server's fused small-bulk encoding instead of duplicating RESP
+ * serialization here. */
+static void addWritePreparedReplyZvScore(writePreparedClient *wpc, const_sds item) {
     char score[ZVSET_SCORE_BUFLEN];
-    char chunk[ZVSET_SCORE_BUFLEN + 32];
     size_t len = zvItemFormatScoreBuf(item, score);
-    addReplyProto(c, chunk, zvWriteBulk(chunk, score, len));
+    addWritePreparedReplyBulkCBuffer(wpc, score, len);
+}
+
+static void addReplyZvScore(client *c, const_sds item) {
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (wpc) addWritePreparedReplyZvScore(wpc, item);
 }
 
 /* Reply with one element: the member, plus its score when withscores is
- * set, optionally nested as a two element array. The whole element is
- * appended as a single protocol chunk, which is what dominates the cost
- * of large range replies. */
-static void addReplyZvPair(client *c, const_sds item, int withscores, int nested) {
+ * set, optionally nested as a two element array. */
+static void addWritePreparedReplyZvPair(writePreparedClient *wpc, const_sds item, int withscores, int nested) {
     size_t member_len;
     const char *member = zvItemMember(item, &member_len);
-    if (member_len > ZV_REPLY_INLINE_MEMBER) {
-        if (nested) addReplyArrayLen(c, 2);
-        addReplyBulkCBuffer(c, member, member_len);
-        if (withscores) addReplyZvScore(c, item);
-        return;
-    }
-    char chunk[ZV_REPLY_CHUNK];
-    size_t n = 0;
-    if (nested) {
-        memcpy(chunk, "*2\r\n", 4);
-        n = 4;
-    }
-    n += zvWriteBulk(chunk + n, member, member_len);
-    if (withscores) {
-        char score[ZVSET_SCORE_BUFLEN];
-        size_t len = zvItemFormatScoreBuf(item, score);
-        n += zvWriteBulk(chunk + n, score, len);
-    }
-    addReplyProto(c, chunk, n);
+    if (nested) addWritePreparedReplyArrayLen(wpc, 2);
+    addWritePreparedReplyBulkCBuffer(wpc, member, member_len);
+    if (withscores) addWritePreparedReplyZvScore(wpc, item);
 }
 
 /* Reply with one range element: member, plus the score with WITHSCORES.
  * RESP3 nests [member, score] pairs like ZRANGE; RESP2 stays flat. */
-static void addReplyZvElement(client *c, const_sds item, int withscores) {
-    addReplyZvPair(c, item, withscores, withscores && c->resp > 2);
+static void addWritePreparedReplyZvElement(writePreparedClient *wpc, const_sds item, int withscores, int resp) {
+    addWritePreparedReplyZvPair(wpc, item, withscores, withscores && resp > 2);
 }
 
 /* ZVADD key [NX|XX] [GT|LT] [CH] [INCR] score member [score member ...]
@@ -308,29 +270,74 @@ void zvscoreCommand(client *c) {
     addReplyZvScore(c, entry);
 }
 
+#define ZVMSCORE_FIND_BATCH_SIZE 16
+static_assert(ZVMSCORE_FIND_BATCH_SIZE <= HASHTABLE_FIND_BATCH_MAX_SIZE,
+              "ZVMSCORE batch size exceeds hashtable batch lookup limit");
+
+static void zvmscoreReplyWithHashtable(writePreparedClient *wpc, hashtable *ht, robj **members, size_t count) {
+    const void *keys[ZVMSCORE_FIND_BATCH_SIZE];
+    void *found_entries[ZVMSCORE_FIND_BATCH_SIZE];
+    while (count) {
+        size_t batch = count > ZVMSCORE_FIND_BATCH_SIZE ? ZVMSCORE_FIND_BATCH_SIZE : count;
+
+        /* The same SDS may appear more than once, so only mark it once. */
+        for (size_t i = 0; i < batch; i++) {
+            sds member = objectGetVal(members[i]);
+            if (!zsetIsLookupKey(member)) zsetMarkLookupKey(member);
+            keys[i] = member;
+        }
+
+        uint32_t result = hashtableFindBatch(ht, (int)batch, keys, found_entries);
+
+        /* Unmark each SDS once; later duplicates are already unmarked. */
+        for (size_t i = 0; i < batch; i++) {
+            sds member = objectGetVal(members[i]);
+            if (zsetIsLookupKey(member)) zsetUnmarkLookupKey(member);
+        }
+
+        for (size_t i = 0; i < batch; i++) {
+            if ((result >> i) & 1) {
+                addWritePreparedReplyZvScore(wpc, found_entries[i]);
+            } else {
+                addWritePreparedReplyNull(wpc);
+            }
+        }
+
+        members += batch;
+        count -= batch;
+    }
+}
+
 void zvmscoreCommand(client *c) {
     robj *key = c->argv[1];
     robj *zobj;
 
     zobj = lookupKeyRead(c->db, key);
-    if (zobj == NULL) {
-        addReplyArrayLen(c, c->argc - 2);
-        for (int j = 2; j < c->argc; j++) {
-            addReplyNull(c);
-        }
-        return;
-    }
     if (checkType(c, zobj, OBJ_ZVSET)) return;
 
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
+    size_t count = (size_t)(c->argc - 2);
+    addWritePreparedReplyArrayLen(wpc, count);
+    if (zobj == NULL) {
+        for (size_t i = 0; i < count; i++) addWritePreparedReplyNull(wpc);
+        return;
+    }
+
     zvset *zs = objectGetVal(zobj);
-    addReplyArrayLen(c, c->argc - 2);
-    for (int j = 2; j < c->argc; j++) {
-        void *entry = zvsetFind(zs, objectGetVal(c->argv[j]));
+    /* Prefer hashtable batch lookup to improve performance. */
+    if (!zvsetIsCompact(zs) && count > 1) {
+        zvmscoreReplyWithHashtable(wpc, zs->ht, c->argv + 2, count);
+        return;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        void *entry = zvsetFind(zs, objectGetVal(c->argv[i + 2]));
         if (entry == NULL) {
-            addReplyNull(c);
+            addWritePreparedReplyNull(wpc);
             continue;
         }
-        addReplyZvScore(c, entry);
+        addWritePreparedReplyZvScore(wpc, entry);
     }
 }
 
@@ -352,13 +359,18 @@ static void zvrankGenericCommand(client *c, int reverse) {
         withscore = 1;
     }
 
-    if ((zobj = lookupKeyReadOrReply(c, key, shared.null[c->resp])) == NULL || checkType(c, zobj, OBJ_ZVSET))
+    robj *reply = withscore ? shared.nullarray[c->resp] : shared.null[c->resp];
+    if ((zobj = lookupKeyReadOrReply(c, key, reply)) == NULL || checkType(c, zobj, OBJ_ZVSET))
         return;
 
     zvset *zs = objectGetVal(zobj);
     void *entry = zvsetFind(zs, objectGetVal(c->argv[2]));
     if (entry == NULL) {
-        addReplyNull(c);
+        if (withscore) {
+            addReplyNullArray(c);
+        } else {
+            addReplyNull(c);
+        }
         return;
     }
     long rank = zvsetRankOf(zs, entry);
@@ -559,13 +571,14 @@ static unsigned long zvRangeResultCount(unsigned long lo, unsigned long hi, long
 }
 
 typedef struct zvRangeEmitCtx {
-    client *c;
+    writePreparedClient *wpc;
     int withscores;
+    int resp;
 } zvRangeEmitCtx;
 
 static void zvRangeEmitClient(void *ctx, const_sds item) {
     zvRangeEmitCtx *ectx = ctx;
-    addReplyZvElement(ectx->c, item, ectx->withscores);
+    addWritePreparedReplyZvElement(ectx->wpc, item, ectx->withscores, ectx->resp);
 }
 
 /* Collect packed-item copies for RANGESTORE (dst may be src). */
@@ -640,8 +653,10 @@ static void zvrangeGenericCommand(client *c, robj *dstkey, int keyidx, zvRangeTy
         zfree(col.items);
         return;
     }
-    addReplyArrayLen(c, (r.withscores && c->resp <= 2) ? n * 2 : n);
-    zvRangeEmitCtx ctx = {c, r.withscores};
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
+    addWritePreparedReplyArrayLen(wpc, (r.withscores && c->resp <= 2) ? n * 2 : n);
+    zvRangeEmitCtx ctx = {wpc, r.withscores, c->resp};
     zvIterateRange(zs, lo, hi, r.reverse, r.offset, r.count, zvRangeEmitClient, &ctx);
 }
 
@@ -860,22 +875,6 @@ static unsigned long zvRandomBelow(unsigned long n) {
     return (unsigned long)(x % n);
 }
 
-/* Initial reply header mirroring addZpopInitialReply. */
-static void zvPopInitialReply(client *c, int emitkey, int use_nested_array, long rangelen, robj *key) {
-    if (!use_nested_array && !emitkey) {
-        addReplyArrayLen(c, rangelen * 2);
-    } else if (use_nested_array && !emitkey) {
-        addReplyArrayLen(c, rangelen);
-    } else if (!use_nested_array && emitkey) {
-        addReplyArrayLen(c, rangelen * 2 + 1);
-        addReplyBulk(c, key);
-    } else {
-        addReplyArrayLen(c, 2);
-        addReplyBulk(c, key);
-        addReplyArrayLen(c, rangelen);
-    }
-}
-
 /* Generic pop used by ZVPOPMIN/ZVPOPMAX/ZVMPOP and the blocking variants.
  * zvsetPop() transfers item ownership to us; it is freed once replied. */
 void genericZvpopCommand(client *c,
@@ -923,6 +922,10 @@ void genericZvpopCommand(client *c,
     long rangelen = (count > llen) ? llen : count;
     long result_count = 0;
 
+    /* Write commands must mutate even for clients that cannot receive a
+     * reply (for example the replication stream). */
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+
     zvsetPauseAutoShrink(zs);
     do {
         sds item = zvsetPop(zs, where == ZVPOP_MAX);
@@ -932,10 +935,10 @@ void genericZvpopCommand(client *c,
         if (result_count == 0) {
             char *events[2] = {"zvpopmin", "zvpopmax"};
             notifyKeyspaceEvent(NOTIFY_ZSET, events[where], key, c->db->id);
-            zvPopInitialReply(c, emitkey, use_nested_array, rangelen, key);
+            if (wpc) addZpopInitialReply(c, emitkey, use_nested_array, rangelen, key);
         }
 
-        addReplyZvPair(c, item, 1, use_nested_array);
+        if (wpc) addWritePreparedReplyZvPair(wpc, item, 1, use_nested_array);
         sdsfree(item);
         ++result_count;
     } while (--rangelen);
@@ -1166,6 +1169,9 @@ void zvrandmemberCommand(client *c) {
         return;
     }
 
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
+
     if (allow_dup || want >= len / 4) {
         /* Dense distinct samples use a pointer array: the tree is walked
          * once rather than searched independently for every chosen rank.
@@ -1180,7 +1186,7 @@ void zvrandmemberCommand(client *c) {
                 serverAssert(items[i] != NULL);
             }
         }
-        addReplyArrayLen(c, (withscores && c->resp <= 2) ? want * 2 : want);
+        addWritePreparedReplyArrayLen(wpc, (withscores && c->resp <= 2) ? want * 2 : want);
         for (unsigned long i = 0; i < want; i++) {
             const_sds item;
             if (allow_dup) {
@@ -1194,7 +1200,7 @@ void zvrandmemberCommand(client *c) {
                 items[i] = item;
             }
             serverAssert(item != NULL);
-            addReplyZvElement(c, item, withscores);
+            addWritePreparedReplyZvElement(wpc, item, withscores, c->resp);
             if (c->flag.close_asap) break;
         }
         zfree(items);
@@ -1207,7 +1213,7 @@ void zvrandmemberCommand(client *c) {
      * is emitted. Position i is never read again, so only j needs to be
      * stored for future swaps. */
     hashtable *map = hashtableCreate(&zvRankMapHashtableType);
-    addReplyArrayLen(c, (withscores && c->resp <= 2) ? want * 2 : want);
+    addWritePreparedReplyArrayLen(wpc, (withscores && c->resp <= 2) ? want * 2 : want);
     for (unsigned long i = 0; i < want; i++) {
         unsigned long j = i + zvRandomBelow(len - i);
         unsigned long vi = zvRankMapGet(map, i, i);
@@ -1215,7 +1221,7 @@ void zvrandmemberCommand(client *c) {
         if (j != i) zvRankMapSet(map, j, vi);
         const_sds item = zvsetGetAtRank(zs, vj);
         serverAssert(item != NULL);
-        addReplyZvElement(c, item, withscores);
+        addWritePreparedReplyZvElement(wpc, item, withscores, c->resp);
         if (c->flag.close_asap) break;
     }
     zvRankMapFree(map);
@@ -1407,6 +1413,9 @@ void zvqueryCommand(client *c) {
 
     /* Stream in vector order with no transient copy of the result set. */
     void *arraylen_ptr = addReplyDeferredLen(c);
+    if (arraylen_ptr == NULL) return;
+    writePreparedClient *wpc = prepareClientForFutureWrites(c);
+    if (!wpc) return;
     long emitted = 0;
     long skipped = 0;
     zvsetIterator it;
@@ -1420,7 +1429,7 @@ void zvqueryCommand(client *c) {
             skipped++;
             continue;
         }
-        addReplyZvElement(c, item, withscores);
+        addWritePreparedReplyZvElement(wpc, item, withscores, c->resp);
         emitted++;
         if (count >= 0 && emitted >= count) break;
     }
@@ -1717,15 +1726,18 @@ static void zvsetopGenericCommand(client *c, robj *dstkey, int numkeysIndex, int
         }
     } else {
         unsigned long length = zvsetLength(tmp);
-        if (withscores && c->resp == 2)
-            addReplyArrayLen(c, length * 2);
-        else
-            addReplyArrayLen(c, length);
+        writePreparedClient *wpc = prepareClientForFutureWrites(c);
+        if (!wpc) {
+            decrRefCount(tmpobj);
+            zfree(src);
+            return;
+        }
+        addWritePreparedReplyArrayLen(wpc, (withscores && c->resp == 2) ? length * 2 : length);
         zvsetIterator it;
         zvsetInitIterator(&it, tmp);
         const_sds item;
         while ((item = zvsetNext(&it)) != NULL) {
-            addReplyZvElement(c, item, withscores);
+            addWritePreparedReplyZvElement(wpc, item, withscores, c->resp);
         }
         decrRefCount(tmpobj);
     }

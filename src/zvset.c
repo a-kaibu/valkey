@@ -5,7 +5,6 @@
 #include "fbtree.h"
 #include "zmalloc.h"
 #include "util.h"
-#include "fpconv_dtoa.h"
 
 #include <string.h>
 #include <strings.h>
@@ -124,20 +123,11 @@ int zvScoreIncrement(zvScore *result, const zvScore *base, const zvScore *delta)
 
 /* Format a parsed vector as "v0#v1#..." into buf (at least
  * ZVSET_SCORE_BUFLEN bytes). Returns the formatted length. */
-/* Format one component like ZSET replies (d2string): integral values use
- * the much faster integer printer, everything else the shortest
- * round-trip representation. -0 never reaches here (canonicalized). */
-static inline size_t zvFormatDouble(double v, char *buf) {
-    long long ll;
-    if (double2ll(v, &ll)) return ll2string(buf, 21, ll);
-    return fpconv_dtoa(v, buf);
-}
-
 size_t zvScoreFormatBuf(const zvScore *score, char *buf) {
     size_t len = 0;
     for (int i = 0; i < score->len; i++) {
         if (i > 0) buf[len++] = '#';
-        len += zvFormatDouble(score->values[i], buf + len);
+        len += (size_t)d2string(buf + len, ZVSET_SCORE_BUFLEN - len, score->values[i]);
     }
     return len;
 }
@@ -1009,7 +999,7 @@ size_t zvItemFormatScoreBuf(const_sds item, char *buf) {
         uint64_t sortable;
         memcpy(&sortable, item + 1 + (size_t)i * 8, sizeof(sortable));
         if (i > 0) buf[len++] = '#';
-        len += zvFormatDouble(zvSortableToScore(sortable), buf + len);
+        len += (size_t)d2string(buf + len, ZVSET_SCORE_BUFLEN - len, zvSortableToScore(sortable));
     }
     return len;
 }

@@ -3789,6 +3789,7 @@ int zsetDel(robj *zobj, sds ele);
 robj *zsetDup(robj *o);
 robj *zvsetDup(robj *o);
 unsigned long zvsetObjectLength(const robj *zobj);
+void addZpopInitialReply(client *c, int emitkey, int use_nested_array, long rangelen, robj *key);
 void genericZpopCommand(client *c,
                         robj **keyv,
                         int keyc,

@@ -158,6 +158,22 @@ foreach {zv_encoding zv_max_entries} {compact 128 btree 0} {
             zv_create x 1#2 a 3#4 b
             assert_equal {1#2 3#4 {}} [r zvmscore x a b nok]
             assert_equal {{} {}} [r zvmscore nokey a b]
+
+            # Cross the compact threshold and exercise duplicate lookup keys
+            # in the btree batch path.
+            r del zvmscore-batch
+            for {set i 1} {$i <= 129} {incr i} {
+                r zvadd zvmscore-batch $i [format "m%02d" $i]
+            }
+            assert_encoding btree zvmscore-batch
+            assert_equal {1 {} 1 4} [r zvmscore zvmscore-batch m01 missing m01 m04]
+            set members {missing}
+            set expected [list {}]
+            for {set i 1} {$i <= 19} {incr i} {
+                lappend members [format "m%02d" $i]
+                lappend expected $i
+            }
+            assert_equal $expected [r zvmscore zvmscore-batch {*}$members]
         }
 
         test "ZVRANK WITHSCORE and ZVREVRANK" {
@@ -173,6 +189,20 @@ foreach {zv_encoding zv_max_entries} {compact 128 btree 0} {
             r zvadd x 0 c
             assert_equal 2 [r zvrevrank x c]
             assert_equal 0 [r zvrevrank x b]
+        }
+
+        test "ZVRANK WITHSCORE missing replies are null arrays" {
+            zv_create x 1 a
+            set nullres {*-1}
+            if {$::force_resp3} {
+                set nullres {_}
+            }
+            r readraw 1
+            assert_equal $nullres [r zvrank x missing withscore]
+            assert_equal $nullres [r zvrevrank x missing withscore]
+            assert_equal $nullres [r zvrank nokey a withscore]
+            assert_equal $nullres [r zvrevrank nokey a withscore]
+            r readraw 0
         }
 
         test "ZVRANK first/middle/last/missing/update" {
