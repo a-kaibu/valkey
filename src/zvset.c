@@ -11,9 +11,11 @@
 #include <math.h>
 #include <arpa/inet.h>
 
-/* PoC: duplicate of ordered_index.c score normalization.
- * Intentionally not shared (per PoC instructions). */
+/* Keep in sync with ordered_index.c score normalization. It is duplicated
+ * rather than exported because OrderedIndex hides its packed-key
+ * representation behind an implementation-agnostic interface. */
 uint64_t zvScoreToSortable(double score) {
+    serverAssert(!isnan(score));
     if (score == 0.0) score = 0.0;
     uint64_t bits;
     memcpy(&bits, &score, sizeof(bits));
@@ -923,8 +925,8 @@ int zvsetLexRangeToRanks(zvset *zs, const char *min, size_t minlen, const char *
     return C_OK;
 }
 
-/* Rank a score would take if inserted: before every equal score
- * (forward) or after every equal score (reverse, counted from the top). */
+/* Rank a score would take if inserted: before every equal score in the
+ * requested direction (reverse ranks count strictly greater scores). */
 unsigned long zvsetRankByScore(zvset *zs, const zvScore *score, int reverse) {
     char buf[ZV_SEEK_KEY_SIZE];
     unsigned long lo, hi;

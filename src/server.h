@@ -4232,6 +4232,8 @@ int lmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult
 int blmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int zmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int zvmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
+int bzvmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int setGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 int bitfieldGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result);
 

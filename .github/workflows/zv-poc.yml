@@ -202,7 +202,7 @@ jobs:
           # this branch. Comparing with the original PoC base would attribute
           # unrelated upstream performance changes to ZV.
           if [ -z "$base" ] && git rev-parse --verify --quiet origin/unstable^{commit} >/dev/null; then
-            base="$(git merge-base HEAD origin/unstable)"
+            base="$(git merge-base HEAD origin/unstable || true)"
           fi
           # Pre-merge history did not contain origin/unstable; keep the old
           # fallback so those commits can still be benchmarked.

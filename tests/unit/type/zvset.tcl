@@ -205,6 +205,13 @@ foreach {zv_encoding zv_max_entries} {compact 128 btree 0} {
             r readraw 0
         }
 
+        test "ZVMPOP key extraction" {
+            assert_equal {k1 k2} [r command getkeys zvmpop 2 k1 k2 min]
+            assert_equal {k1 k2} [r command getkeys zvmpop 2 k1 k2 max count 2]
+            assert_equal {k1 k2} [r command getkeys bzvmpop 0 2 k1 k2 min]
+            assert_equal {k1 k2} [r command getkeys bzvmpop 0 2 k1 k2 max count 2]
+        }
+
         test "ZVRANK first/middle/last/missing/update" {
             zv_create x 1 a 2 b 3 c
             assert_equal 0 [r zvrank x a]

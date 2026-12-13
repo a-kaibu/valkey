@@ -57,7 +57,8 @@ SCAN: `ZVSCAN` (汎用SCAN経路, MATCH/COUNT, member+vector返却)。
 
 - 各scoreは `ordered_index.c` の `scoreToSortable()` と同一変換の
   sortable big-endian u64 (`zvScoreToSortable()` in `src/zvset.c`)。
-  PoC指示通り共通化せずZV側に複製。
+  `OrderedIndex` がpacked-key表現を公開しないため、PoCではZV側に複製する。
+  共有化する場合は表現ではなく変換helperだけを公開する設計が必要。
 - 同一keyでは `dims` が全itemで同一のため先頭1Bは順序に影響しない。
 
 ## ordering rule
@@ -161,7 +162,7 @@ key単位で固定。最初の `ZVADD` で確定し、以降の不一致は
 | RANGESTORE | `zvIterateRange()` 収集 → 新規build → 置換              |
 | QUERY      | 先頭次元のtree range seek + `zvItemScoreAt()` filter     |
 | COPY       | 降順 `fbtreePrev()` walk + `fbtreeInsert`               |
-| RDB save   | hashtable walk → member + binary doubles                |
+| RDB save   | ordered iterator walk → member + binary doubles       |
 | AOF rewrite| `ZVADD` 再発行 (`rewriteZvsetObject()`)                 |
 | defrag     | `fbtreeDefragScan()` + hashtable pointer更新callback    |
 | blocking   | 専用の `BLOCKED_ZVSET`。ZSETと共用するとZVADDでBZPOPMIN |

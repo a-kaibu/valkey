@@ -10057,7 +10057,7 @@ struct COMMAND_ARG BZVMPOP_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* BZVPOPMAX key specs */
 keySpec BZVPOPMAX_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={-2,1,0}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={-2,1,0}}
 };
 #endif
 
@@ -10082,7 +10082,7 @@ struct COMMAND_ARG BZVPOPMAX_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* BZVPOPMIN key specs */
 keySpec BZVPOPMIN_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={-2,1,0}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={-2,1,0}}
 };
 #endif
 
@@ -11299,7 +11299,7 @@ struct COMMAND_ARG ZVDIFFSTORE_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* ZVINCRBY key specs */
 keySpec ZVINCRBY_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_UPDATE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
 };
 #endif
 
@@ -11471,7 +11471,7 @@ struct COMMAND_ARG ZVLEXCOUNT_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* ZVMPOP key specs */
 keySpec ZVMPOP_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={2},KSPEC_FK_KEYNUM,.fk.keynum={0,1,1}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_KEYNUM,.fk.keynum={0,1,1}}
 };
 #endif
 
@@ -11529,7 +11529,7 @@ struct COMMAND_ARG ZVMSCORE_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* ZVPOPMAX key specs */
 keySpec ZVPOPMAX_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
 };
 #endif
 
@@ -11554,7 +11554,7 @@ struct COMMAND_ARG ZVPOPMAX_Args[] = {
 #ifndef SKIP_CMD_KEY_SPECS_TABLE
 /* ZVPOPMIN key specs */
 keySpec ZVPOPMIN_Keyspecs[1] = {
-{NULL,CMD_KEY_RW|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
+{NULL,CMD_KEY_RW|CMD_KEY_ACCESS|CMD_KEY_DELETE,KSPEC_BS_INDEX,.bs.index={1},KSPEC_FK_RANGE,.fk.range={0,1,0}}
 };
 #endif
 
@@ -14203,7 +14203,7 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("bzmpop","Removes and returns a member by score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped.","O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.","7.0.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZMPOP_History,0,BZMPOP_Tips,0,bzmpopCommand,-5,CMD_WRITE|CMD_BLOCKING,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZMPOP_Keyspecs,1,bzmpopGetKeys,5),.args=BZMPOP_Args},
 {MAKE_CMD("bzpopmax","Removes and returns the member with the highest score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped.","O(log(N)) with N being the number of elements in the sorted set.","5.0.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZPOPMAX_History,1,BZPOPMAX_Tips,0,bzpopmaxCommand,-3,CMD_WRITE|CMD_FAST|CMD_BLOCKING,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZPOPMAX_Keyspecs,1,NULL,2),.args=BZPOPMAX_Args},
 {MAKE_CMD("bzpopmin","Removes and returns the member with the lowest score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped.","O(log(N)) with N being the number of elements in the sorted set.","5.0.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZPOPMIN_History,1,BZPOPMIN_Tips,0,bzpopminCommand,-3,CMD_WRITE|CMD_FAST|CMD_BLOCKING,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZPOPMIN_Keyspecs,1,NULL,2),.args=BZPOPMIN_Args},
-{MAKE_CMD("bzvmpop","Pops the first non-empty ZVSET among the keys, blocking if all empty.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZVMPOP_History,0,BZVMPOP_Tips,0,bzvmpopCommand,-5,CMD_WRITE|CMD_BLOCKING|CMD_FAST,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZVMPOP_Keyspecs,1,NULL,5),.args=BZVMPOP_Args},
+{MAKE_CMD("bzvmpop","Pops the first non-empty ZVSET among the keys, blocking if all empty.","O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZVMPOP_History,0,BZVMPOP_Tips,0,bzvmpopCommand,-5,CMD_WRITE|CMD_BLOCKING,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZVMPOP_Keyspecs,1,bzvmpopGetKeys,5),.args=BZVMPOP_Args},
 {MAKE_CMD("bzvpopmax","Removes and returns the highest-vector member, blocking if empty.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZVPOPMAX_History,0,BZVPOPMAX_Tips,0,bzvpopmaxCommand,-3,CMD_WRITE|CMD_BLOCKING|CMD_FAST,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZVPOPMAX_Keyspecs,1,NULL,2),.args=BZVPOPMAX_Args},
 {MAKE_CMD("bzvpopmin","Removes and returns the lowest-vector member, blocking if empty.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,BZVPOPMIN_History,0,BZVPOPMIN_Tips,0,bzvpopminCommand,-3,CMD_WRITE|CMD_BLOCKING|CMD_FAST,ACL_CATEGORY_BLOCKING|ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,BZVPOPMIN_Keyspecs,1,NULL,2),.args=BZVPOPMIN_Args},
 {MAKE_CMD("zadd","Adds one or more members to a sorted set, or updates their scores. Creates the key if it doesn't exist.","O(log(N)) for each item added, where N is the number of elements in the sorted set.","1.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZADD_History,3,ZADD_Tips,0,zaddCommand,-4,CMD_WRITE|CMD_DENYOOM|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZADD_Keyspecs,1,NULL,5),.args=ZADD_Args},
@@ -14243,13 +14243,13 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("zvcount","Returns the number of members in a ZVSET within a vector score range.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVCOUNT_History,0,ZVCOUNT_Tips,0,zvcountCommand,4,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVCOUNT_Keyspecs,1,NULL,3),.args=ZVCOUNT_Args},
 {MAKE_CMD("zvdiff","Returns the difference of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVDIFF_History,0,ZVDIFF_Tips,0,zvdiffCommand,-3,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET,NULL,ZVDIFF_Keyspecs,1,NULL,5),.args=ZVDIFF_Args},
 {MAKE_CMD("zvdiffstore","Stores the difference of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVDIFFSTORE_History,0,ZVDIFFSTORE_Tips,0,zvdiffstoreCommand,-4,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVDIFFSTORE_Keyspecs,2,NULL,5),.args=ZVDIFFSTORE_Args},
-{MAKE_CMD("zvincrby","Increments the vector score of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVINCRBY_History,0,ZVINCRBY_Tips,0,zvincrbyCommand,4,CMD_WRITE|CMD_DENYOOM|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVINCRBY_Keyspecs,1,NULL,3),.args=ZVINCRBY_Args},
+{MAKE_CMD("zvincrby","Increments the vector score of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVINCRBY_History,0,ZVINCRBY_Tips,0,zvincrbyCommand,4,CMD_WRITE|CMD_DENYOOM|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVINCRBY_Keyspecs,1,NULL,3),.args=ZVINCRBY_Args,.member_arg_index=3},
 {MAKE_CMD("zvinter","Returns the intersection of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVINTER_History,0,ZVINTER_Tips,0,zvinterCommand,-3,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET,NULL,ZVINTER_Keyspecs,1,NULL,5),.args=ZVINTER_Args},
 {MAKE_CMD("zvintercard","Returns the cardinality of the intersection (with LIMIT).","O(1) for a single key; O(N*K) otherwise, where N is the smallest input cardinality and K is the number of keys.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVINTERCARD_History,0,ZVINTERCARD_Tips,0,zvintercardCommand,-3,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET,NULL,ZVINTERCARD_Keyspecs,1,NULL,3),.args=ZVINTERCARD_Args},
 {MAKE_CMD("zvinterstore","Stores the intersection of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVINTERSTORE_History,0,ZVINTERSTORE_Tips,0,zvinterstoreCommand,-4,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVINTERSTORE_Keyspecs,2,NULL,5),.args=ZVINTERSTORE_Args},
 {MAKE_CMD("zvlexcount","Returns the number of members in a ZVSET member-name range. Requires uniform vector scores.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVLEXCOUNT_History,0,ZVLEXCOUNT_Tips,0,zvlexcountCommand,4,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVLEXCOUNT_Keyspecs,1,NULL,3),.args=ZVLEXCOUNT_Args},
-{MAKE_CMD("zvmpop","Pops the first non-empty ZVSET among the keys.","O(log(N)*M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVMPOP_History,0,ZVMPOP_Tips,0,zvmpopCommand,-4,CMD_WRITE,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVMPOP_Keyspecs,1,NULL,4),.args=ZVMPOP_Args},
-{MAKE_CMD("zvmscore","Returns the vector scores of multiple members in a ZVSET.","O(1) for each member.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVMSCORE_History,0,ZVMSCORE_Tips,0,zvmscoreCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVMSCORE_Keyspecs,1,NULL,2),.args=ZVMSCORE_Args},
+{MAKE_CMD("zvmpop","Pops the first non-empty ZVSET among the keys.","O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVMPOP_History,0,ZVMPOP_Tips,0,zvmpopCommand,-4,CMD_WRITE,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVMPOP_Keyspecs,1,zvmpopGetKeys,4),.args=ZVMPOP_Args},
+{MAKE_CMD("zvmscore","Returns the vector scores of multiple members in a ZVSET.","O(1) for each member.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVMSCORE_History,0,ZVMSCORE_Tips,0,zvmscoreCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVMSCORE_Keyspecs,1,NULL,2),.args=ZVMSCORE_Args,.member_arg_index=2},
 {MAKE_CMD("zvpopmax","Removes and returns the highest-vector members in a ZVSET.","O(log(N)*M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVPOPMAX_History,0,ZVPOPMAX_Tips,0,zvpopmaxCommand,-2,CMD_WRITE|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVPOPMAX_Keyspecs,1,NULL,2),.args=ZVPOPMAX_Args},
 {MAKE_CMD("zvpopmin","Removes and returns the lowest-vector members in a ZVSET.","O(log(N)*M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVPOPMIN_History,0,ZVPOPMIN_Tips,0,zvpopminCommand,-2,CMD_WRITE|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVPOPMIN_Keyspecs,1,NULL,2),.args=ZVPOPMIN_Args},
 {MAKE_CMD("zvquery","Experimental multi-dimensional conditional scan over a ZVSET.","O(F+log(N)+C*(F+1)) with a filter on dimension zero, where C is the candidate count; O(N*(F+1)) otherwise. N is the cardinality and F the filter count.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVQUERY_History,0,ZVQUERY_Tips,0,zvqueryCommand,-2,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVQUERY_Keyspecs,1,NULL,4),.args=ZVQUERY_Args},
@@ -14258,19 +14258,19 @@ struct COMMAND_STRUCT serverCommandTable[] = {
 {MAKE_CMD("zvrangebylex","Returns members in a ZVSET member-name range. Requires uniform vector scores.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANGEBYLEX_History,0,ZVRANGEBYLEX_Tips,0,zvrangebylexCommand,-4,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVRANGEBYLEX_Keyspecs,1,NULL,4),.args=ZVRANGEBYLEX_Args},
 {MAKE_CMD("zvrangebyscore","Returns members in a ZVSET vector score range.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANGEBYSCORE_History,0,ZVRANGEBYSCORE_Tips,0,zvrangebyscoreCommand,-4,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVRANGEBYSCORE_Keyspecs,1,NULL,5),.args=ZVRANGEBYSCORE_Args},
 {MAKE_CMD("zvrangestore","Stores a ZVSET range into a destination key.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANGESTORE_History,0,ZVRANGESTORE_Tips,0,zvrangestoreCommand,-5,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW|ACL_CATEGORY_WRITE,NULL,ZVRANGESTORE_Keyspecs,2,NULL,7),.args=ZVRANGESTORE_Args},
-{MAKE_CMD("zvrank","Returns the rank of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANK_History,0,ZVRANK_Tips,0,zvrankCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVRANK_Keyspecs,1,NULL,3),.args=ZVRANK_Args},
+{MAKE_CMD("zvrank","Returns the rank of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANK_History,0,ZVRANK_Tips,0,zvrankCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVRANK_Keyspecs,1,NULL,3),.args=ZVRANK_Args,.member_arg_index=2},
 {MAKE_CMD("zvrankbyscore","Returns the rank a vector score would take in a ZVSET, ordered from low to high.","O(log(N)) with N being the number of members in the sorted set.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVRANKBYSCORE_History,0,ZVRANKBYSCORE_Tips,0,zvrankbyscoreCommand,3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVRANKBYSCORE_Keyspecs,1,NULL,2),.args=ZVRANKBYSCORE_Args},
-{MAKE_CMD("zvrem","Removes one or more members from a ZVSET.","O(log(N)) for each member removed.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREM_History,0,ZVREM_Tips,0,zvremCommand,-3,CMD_WRITE|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVREM_Keyspecs,1,NULL,2),.args=ZVREM_Args},
+{MAKE_CMD("zvrem","Removes one or more members from a ZVSET.","O(log(N)) for each member removed.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREM_History,0,ZVREM_Tips,0,zvremCommand,-3,CMD_WRITE|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVREM_Keyspecs,1,NULL,2),.args=ZVREM_Args,.member_arg_index=2},
 {MAKE_CMD("zvremrangebylex","Removes members in a ZVSET member-name range. Requires uniform vector scores.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREMRANGEBYLEX_History,0,ZVREMRANGEBYLEX_Tips,0,zvremrangebylexCommand,4,CMD_WRITE,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVREMRANGEBYLEX_Keyspecs,1,NULL,3),.args=ZVREMRANGEBYLEX_Args},
 {MAKE_CMD("zvremrangebyrank","Removes members in a ZVSET index range.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREMRANGEBYRANK_History,0,ZVREMRANGEBYRANK_Tips,0,zvremrangebyrankCommand,4,CMD_WRITE,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVREMRANGEBYRANK_Keyspecs,1,NULL,3),.args=ZVREMRANGEBYRANK_Args},
 {MAKE_CMD("zvremrangebyscore","Removes members in a ZVSET vector score range.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREMRANGEBYSCORE_History,0,ZVREMRANGEBYSCORE_Tips,0,zvremrangebyscoreCommand,4,CMD_WRITE,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVREMRANGEBYSCORE_Keyspecs,1,NULL,3),.args=ZVREMRANGEBYSCORE_Args},
 {MAKE_CMD("zvrevrange","Returns members in a ZVSET index range, ordered from high to low.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANGE_History,0,ZVREVRANGE_Tips,0,zvrevrangeCommand,-4,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVREVRANGE_Keyspecs,1,NULL,4),.args=ZVREVRANGE_Args},
 {MAKE_CMD("zvrevrangebylex","Returns members in a ZVSET member-name range, ordered from high to low. Requires uniform vector scores.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANGEBYLEX_History,0,ZVREVRANGEBYLEX_Tips,0,zvrevrangebylexCommand,-4,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVREVRANGEBYLEX_Keyspecs,1,NULL,4),.args=ZVREVRANGEBYLEX_Args},
 {MAKE_CMD("zvrevrangebyscore","Returns members in a ZVSET vector score range, ordered from high to low.","O(log(N)+M)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANGEBYSCORE_History,0,ZVREVRANGEBYSCORE_Tips,0,zvrevrangebyscoreCommand,-4,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVREVRANGEBYSCORE_Keyspecs,1,NULL,5),.args=ZVREVRANGEBYSCORE_Args},
-{MAKE_CMD("zvrevrank","Returns the reverse rank of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANK_History,0,ZVREVRANK_Tips,0,zvrevrankCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVREVRANK_Keyspecs,1,NULL,3),.args=ZVREVRANK_Args},
+{MAKE_CMD("zvrevrank","Returns the reverse rank of a member in a ZVSET.","O(log(N))","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANK_History,0,ZVREVRANK_Tips,0,zvrevrankCommand,-3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVREVRANK_Keyspecs,1,NULL,3),.args=ZVREVRANK_Args,.member_arg_index=2},
 {MAKE_CMD("zvrevrankbyscore","Returns the rank a vector score would take in a ZVSET, ordered from high to low.","O(log(N)) with N being the number of members in the sorted set.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVREVRANKBYSCORE_History,0,ZVREVRANKBYSCORE_Tips,0,zvrevrankbyscoreCommand,3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVREVRANKBYSCORE_Keyspecs,1,NULL,2),.args=ZVREVRANKBYSCORE_Args},
 {MAKE_CMD("zvscan","Iterates members in a ZVSET with their vector scores.","O(1) per call, O(N) for a full iteration.","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVSCAN_History,0,ZVSCAN_Tips,0,zvscanCommand,-3,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_SLOW,NULL,ZVSCAN_Keyspecs,1,NULL,4),.args=ZVSCAN_Args},
-{MAKE_CMD("zvscore","Returns the vector score of a member in a ZVSET.","O(1)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVSCORE_History,0,ZVSCORE_Tips,0,zvscoreCommand,3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVSCORE_Keyspecs,1,NULL,2),.args=ZVSCORE_Args},
+{MAKE_CMD("zvscore","Returns the vector score of a member in a ZVSET.","O(1)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVSCORE_History,0,ZVSCORE_Tips,0,zvscoreCommand,3,CMD_READONLY|CMD_FAST,ACL_CATEGORY_FAST|ACL_CATEGORY_READ|ACL_CATEGORY_SORTEDSET,NULL,ZVSCORE_Keyspecs,1,NULL,2),.args=ZVSCORE_Args,.member_arg_index=2},
 {MAKE_CMD("zvunion","Returns the union of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVUNION_History,0,ZVUNION_Tips,0,zvunionCommand,-3,CMD_READONLY,ACL_CATEGORY_READ|ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET,NULL,ZVUNION_Keyspecs,1,NULL,5),.args=ZVUNION_Args},
 {MAKE_CMD("zvunionstore","Stores the union of multiple ZVSETs.","O(N*K)","9.2.0",CMD_DOC_NONE,NULL,NULL,"sorted_set",COMMAND_GROUP_SORTED_SET,ZVUNIONSTORE_History,0,ZVUNIONSTORE_Tips,0,zvunionstoreCommand,-4,CMD_WRITE|CMD_DENYOOM,ACL_CATEGORY_SLOW|ACL_CATEGORY_SORTEDSET|ACL_CATEGORY_WRITE,NULL,ZVUNIONSTORE_Keyspecs,2,NULL,5),.args=ZVUNIONSTORE_Args},
 /* stream */

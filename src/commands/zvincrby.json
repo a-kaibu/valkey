@@ -20,6 +20,7 @@
             {
                 "flags": [
                     "RW",
+                    "ACCESS",
                     "UPDATE"
                 ],
                 "begin_search": {
@@ -59,7 +60,7 @@
             },
             {
                 "name": "member",
-                "type": "string"
+                "type": "member"
             }
         ]
     }

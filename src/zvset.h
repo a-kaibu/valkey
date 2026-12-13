@@ -48,8 +48,8 @@ typedef struct zvset {
 } zvset;
 
 #define ZVSET_MAX_DIMENSIONS 255
-/* Formatted "v0#v1#..." upper bound: fpconv_dtoa writes at most 24 bytes
- * per component, plus one '#' separator. */
+/* Formatted "v0#v1#..." upper bound: d2string/fpconv writes at most 24
+ * bytes per component, plus separators and the final NUL. */
 #define ZVSET_SCORE_BUFLEN (ZVSET_MAX_DIMENSIONS * 25)
 
 /* ZVADD input flags. */
