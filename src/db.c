@@ -31,6 +31,7 @@
 #include "listpack.h"
 #include "hotkeys.h"
 #include "ordered_index.h"
+#include "zvset.h"
 #include "cluster.h"
 #include "cluster_migrateslots.h"
 #include "latency.h"
@@ -85,6 +86,7 @@ static robj *dbFindWithDictIndex(serverDb *db, sds key, int dict_index);
  * expired on replicas even if the primary is lagging expiring our key via DELs
  * in the replication link. */
 robj *lookupKey(serverDb *db, robj *key, int flags) {
+    if (server.bio_aof_offload_enabled) replyBlockingTrackKeyRead(db, key);
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
     robj *val = dbFindWithDictIndex(db, objectGetVal(key), dict_index);
     if (val) {
@@ -128,8 +130,10 @@ robj *lookupKey(serverDb *db, robj *key, int flags) {
         /* TODO: Use separate misses stats and notify event for WRITE */
     }
 
-    /* Charge this lookup to hot-key detection. All the policy (whether detection
-     * is on, which lookups count, and sampling) lives in hotkeys.c. */
+    /* Charge this lookup to hot-key detection. It sits after the hit/miss branch
+     * on purpose, so misses are counted by design: a repeatedly-probed key that
+     * isn't there is still real load, and is what makes key creation visible.
+     * HOTKEYS GET can therefore list a key that does not exist. */
     hotkeysRecordLookup(key, db->id, flags);
 
     return val;
@@ -208,7 +212,7 @@ void dbUpdateObjectWithVolatileItemsTracking(serverDb *db, robj *o) {
  * function.
  *
  * If the update_if_existing argument is false, the program is aborted
- * if the key already exists, otherwise, it can fall back to dbOverwrite. */
+ * if the key already exists; otherwise, it can fall back to dbOverwrite. */
 static void dbAddInternal(serverDb *db, robj *key, robj **valref, int update_if_existing) {
     int dict_index = getKVStoreIndexUsingCachedSlot(objectGetVal(key));
     void **oldref = NULL;
@@ -266,7 +270,9 @@ int getCachedKeySlot(sds key) {
      * so we must always recompute the slot for commands coming from the primary or AOF.
      */
     if (server.current_client && server.current_client->slot >= 0 && server.current_client->flag.executing_command &&
-        !mustObeyClient(server.current_client)) {
+        !mustObeyClient(server.current_client) &&
+        server.current_client->cmd &&
+        !(server.current_client->cmd->flags & (CMD_MODULE | CMD_TOUCHES_ARBITRARY_KEYS))) {
         debugServerAssertWithInfo(server.current_client, NULL,
                                   (int)keyHashSlot(key, (int)sdslen(key)) == server.current_client->slot);
         return server.current_client->slot;
@@ -289,7 +295,7 @@ int getCachedKeySlot(sds key) {
  * give more control to the caller, nor will signal the key as ready
  * since it is not useful in this context.
  *
- * The function returns 1 if the key was added to the database, otherwise 0 is returned.
+ * The function returns 1 if the key was added to the database; otherwise, 0 is returned.
  */
 int dbAddRDBLoad(serverDb *db, sds key, robj **valref) {
     int dict_index = getKVStoreIndexForKey(key);
@@ -449,7 +455,7 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
         dbSetValue(db, key, valref, 1, NULL);
     }
     bgIteration_dbEntryModified(*valref);
-    if (!(flags & SETKEY_KEEPTTL)) removeExpire(db, key);
+    if (!(flags & SETKEY_KEEPTTL) && objectGetExpire(*valref) != EXPIRY_NONE) removeExpire(db, key);
     if (!(flags & SETKEY_NO_SIGNAL)) signalModifiedKey(c, db, key);
 }
 
@@ -533,6 +539,10 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
 
         return 1;
     } else {
+        /* Delete miss: the key wasn't there, so nothing was removed. Charged
+         * anyway — a client DEL/UNLINK is activity on the key name whether or
+         * not it resolves, exactly as a lookup miss is counted (lookupKey). */
+        hotkeysRecordDelete(key, db->id, flags);
         return 0;
     }
 }
@@ -749,6 +759,10 @@ void discardTempDb(serverDb **tempDb) {
             dictRelease(tempDb[i]->blocking_keys_unblock_on_nokey);
             dictRelease(tempDb[i]->ready_keys);
             dictRelease(tempDb[i]->watched_keys);
+            if (tempDb[i]->uncommitted_keys) {
+                hashtableRelease(tempDb[i]->uncommitted_keys);
+                tempDb[i]->uncommitted_keys = NULL;
+            }
             zfree(tempDb[i]);
             tempDb[i] = NULL;
         }
@@ -764,10 +778,9 @@ int selectDb(client *c, int id) {
 
 long long dbTotalServerKeyCount(void) {
     long long total = 0;
-    int j;
-    for (j = 0; j < server.dbnum; j++) {
-        if (dbHasNoKeys(j)) continue;
-        total += kvstoreSize(server.db[j]->keys);
+    serverDb *db;
+    forEachCreatedDb(db) {
+        total += kvstoreSize(db->keys);
     }
     return total;
 }
@@ -785,8 +798,13 @@ long long dbTotalServerKeyCount(void) {
  * a context of a client. */
 void signalModifiedKey(client *c, serverDb *db, robj *key) {
     touchWatchedKey(db, key);
-    trackingInvalidateKey(c, key, 1);
     bgIteration_keyModified(db->id, objectGetVal(key));
+    /* Under reply blocking the tracking invalidation is held until the write
+     * is durable; everything above must run right away. */
+    if (replyBlockingSignalModifiedKey(c, db, key)) {
+        return;
+    }
+    trackingInvalidateKey(c, key, 1);
 }
 
 void signalFlushedDb(int dbid, int async) {
@@ -802,6 +820,10 @@ void signalFlushedDb(int dbid, int async) {
         if (server.db[j] == NULL) continue;
         scanDatabaseForDeletedKeys(server.db[j], NULL);
         touchAllWatchedKeysInDb(server.db[j], NULL);
+    }
+
+    if (replyBlockingSignalFlushedDb(async)) {
+        return;
     }
 
     trackingInvalidateKeysOnFlush(async);
@@ -822,7 +844,7 @@ void signalFlushedDb(int dbid, int async) {
  * async: flushes the database in an async manner.
  * no option: determine sync or async according to the value of lazyfree-lazy-user-flush.
  *
- * On success the C_OK is returned, otherwise C_ERR is returned. */
+ * On success the C_OK is returned; otherwise, C_ERR is returned. */
 int parseFlushCommandFlags(client *c, int *flags) {
     /* Parse the optional ASYNC option. */
     if (c->argc == 2 && !strcasecmp(objectGetVal(c->argv[1]), "sync")) {
@@ -911,7 +933,14 @@ void delGenericCommand(client *c, int lazy) {
     int numdel = 0, j;
 
     for (j = 1; j < c->argc; j++) {
-        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) continue;
+        if (expireIfNeeded(c->db, c->argv[j], NULL, 0) == KEY_DELETED) {
+            /* The key was logically expired, so it was removed by the
+             * expire path and never reached the DB delete: without this
+             * the client's own DEL would be classified as passive expiry
+             * and counted as nothing. */
+            hotkeysRecordDelete(c->argv[j], c->db->id, DB_FLAG_KEY_DELETED);
+            continue;
+        }
         int deleted = lazy ? dbAsyncDelete(c->db, c->argv[j]) : dbSyncDelete(c->db, c->argv[j]);
         if (deleted) {
             signalModifiedKey(c, c->db, c->argv[j]);
@@ -1084,14 +1113,11 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
     addScanDataItem(data->result, (const char *)key, sdslen(key));
 }
 
-/* This callback is used by scanGenericCommand in order to collect elements
- * returned by the dictionary iterator into a list. */
+/* Collect borrowed keys and values for SET and HASH hashtable scans. */
 void hashtableScanCallback(void *privdata, void *entry) {
     scanData *data = (scanData *)privdata;
     stringRef val = {NULL, 0};
     sds key = NULL;
-    const char *zset_ptr = NULL;
-    size_t zset_ele_len = 0;
 
     robj *o = data->o;
     data->sampled++;
@@ -1103,9 +1129,6 @@ void hashtableScanCallback(void *privdata, void *entry) {
     /* get key, value */
     if (o->type == OBJ_SET) {
         key = (sds)entry;
-    } else if (o->type == OBJ_ZSET) {
-        orderedIndexItemGetElement((const OrderedIndexItem *)entry, &zset_ptr, &zset_ele_len);
-        /* zset data is copied after filtering */
     } else if (objectGetType(o) == OBJ_HASH) {
         key = entryGetField(entry);
         if (!data->only_keys) {
@@ -1117,27 +1140,8 @@ void hashtableScanCallback(void *privdata, void *entry) {
 
     /* Filter element if it does not match the pattern. */
     if (data->pattern) {
-        const char *match_ptr = (o->type == OBJ_ZSET) ? zset_ptr : key;
-        size_t match_len = (o->type == OBJ_ZSET) ? zset_ele_len : sdslen(key);
-        if (!stringmatchlen(data->pattern, sdslen(data->pattern), match_ptr, match_len, 0)) {
+        if (!stringmatchlen(data->pattern, sdslen(data->pattern), key, sdslen(key), 0)) {
             return;
-        }
-    }
-
-    /* zset data must be copied. Do this after filtering to avoid unneeded
-     * allocations. */
-    if (o->type == OBJ_ZSET) {
-        /* zset data is copied */
-        const char *ptr;
-        size_t ele_len;
-        orderedIndexItemGetElement((const OrderedIndexItem *)entry, &ptr, &ele_len);
-        key = sdsnewlen(ptr, ele_len);
-        if (!data->only_keys) {
-            char buf[MAX_LONG_DOUBLE_CHARS];
-            int len = ld2string(buf, sizeof(buf), orderedIndexItemGetScore((const OrderedIndexItem *)entry), LD_STR_AUTO);
-            sds tmp = sdsnewlen(buf, len);
-            val.buf = (const char *)tmp;
-            val.len = sdslen(tmp);
         }
     }
 
@@ -1145,6 +1149,42 @@ void hashtableScanCallback(void *privdata, void *entry) {
     if (val.buf) {
         addScanDataItem(data->result, val.buf, val.len);
     }
+}
+
+/* Keep stable ZSET item pointers until the reply is written, avoiding member
+ * and score copies during the scan. */
+static void zsetScanReferenceCallback(void *privdata, void *entry) {
+    scanData *data = privdata;
+    data->sampled++;
+    if (data->pattern) {
+        const char *element;
+        size_t len;
+        orderedIndexItemGetElement(entry, &element, &len);
+        if (data->pattern && !stringmatchlen(data->pattern, sdslen(data->pattern), element, len, 0)) return;
+    } else {
+        /* Warm the item for the reply without loading its length twice. */
+        valkey_prefetch(entry);
+    }
+    OrderedIndexItem **item = vectorPush(data->result);
+    *item = entry;
+}
+
+/* Keep stable ZVSET item pointers until the reply is written, mirroring
+ * zsetScanReferenceCallback() above. Packed items are stored in the hashtable
+ * of a btree-encoded zvset. */
+static void zvsetScanReferenceCallback(void *privdata, void *entry) {
+    scanData *data = privdata;
+    data->sampled++;
+    if (data->pattern) {
+        size_t len;
+        const char *member = zvItemMember(entry, &len);
+        if (data->pattern && !stringmatchlen(data->pattern, sdslen(data->pattern), member, len, 0)) return;
+    } else {
+        /* Warm the item for the reply without loading its length twice. */
+        valkey_prefetch(entry);
+    }
+    const_sds *item = vectorPush(data->result);
+    *item = entry;
 }
 
 /* Try to parse a SCAN cursor stored at buffer 'buf':
@@ -1160,7 +1200,7 @@ int parseScanCursorOrReply(client *c, sds buf, unsigned long long *cursor) {
 }
 
 char *obj_type_name[OBJ_TYPE_MAX] = {"string", "list", "set", "zset", "hash", NULL, /* module type is special */
-                                     "stream", "pathhash"};
+                                     "stream", "pathhash", "zvset"};
 
 /* Helper function to get type from a string in scan commands */
 long long getObjectTypeByName(char *name) {
@@ -1256,7 +1296,7 @@ int parseScanOptionsOrReply(client *c, robj *o, int start_idx, bool allow_slot, 
 }
 
 /* This command implements SCAN, HSCAN, SSCAN and CLUSTERSCAN commands.
- * If object 'o' is passed, then it must be a Hash, Set or Zset object, otherwise
+ * If object 'o' is passed, then it must be a Hash, Set or Zset object; otherwise,
  * if 'o' is NULL the command will operate on the dictionary associated with
  * the current database.
  *
@@ -1272,8 +1312,9 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
     vector result;
 
     /* Object must be NULL (to iterate keys names), or the type of the object
-     * must be Set, Sorted Set, or Hash. */
-    serverAssert(o == NULL || o->type == OBJ_SET || objectGetType(o) == OBJ_HASH || o->type == OBJ_ZSET);
+     * must be Set, Sorted Set, Hash or Vector Sorted Set. */
+    serverAssert(o == NULL || o->type == OBJ_SET || objectGetType(o) == OBJ_HASH || o->type == OBJ_ZSET ||
+                 o->type == OBJ_ZVSET);
 
     /* Iterate the collection.
      *
@@ -1285,9 +1326,8 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
 
     /* Handle the case of kvstore, dict or hashtable. */
     hashtable *ht = NULL;
-    /* Set a free callback for the contents of the collected keys list if they
-     * are deep copied temporary strings. We must not free them if they are just
-     * a shallow copy - a pointer to the actual data in the data structure */
+    int use_item_refs = 0;
+    /* Free temporary strings from compact encodings. */
     void (*free_callback)(sds) = sdsfree;
     if (o == NULL) {
         free_callback = NULL;
@@ -1300,10 +1340,15 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
     } else if (o->type == OBJ_ZSET && o->encoding == OBJ_ENCODING_BTREE) {
         zset *zs = objectGetVal(o);
         ht = zs->ht;
-        /* scanning ZSET allocates temporary strings even though it's a dict */
-        free_callback = sdsfree;
+        free_callback = NULL;
+        use_item_refs = 1;
+    } else if (o->type == OBJ_ZVSET && !zvsetIsCompact(objectGetVal(o))) {
+        zvset *zs = objectGetVal(o);
+        ht = zs->ht;
+        free_callback = NULL;
+        use_item_refs = 1;
     }
-    vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, sizeof(stringRef));
+    vectorInit(&result, SCAN_VECTOR_INITIAL_ALLOC, use_item_refs ? sizeof(OrderedIndexItem *) : sizeof(stringRef));
 
     /* For main hash table scan or scannable data structure. */
     if (!o || ht) {
@@ -1322,7 +1367,7 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
          * 4. data.pattern: the pattern string;
          * 5. data.sampled: the maxiteration limit is there in case we're
          * working on an empty dict, one with a lot of empty buckets, and
-         * for the buckets are not empty, we need to limit the spampled number
+         * for the buckets are not empty, we need to limit the sampled number
          * to prevent a long hang time caused by filtering too many keys;
          * 6. data.only_keys: to control whether values will be returned or
          * only keys are returned. */
@@ -1352,7 +1397,11 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             if (o == NULL) {
                 cursor = kvstoreScan(c->db->keys, cursor, slot, final_slot, keysScanCallback, NULL, &data);
             } else {
-                cursor = hashtableScan(ht, cursor, hashtableScanCallback, &data);
+                cursor = hashtableScan(
+                    ht, cursor,
+                    use_item_refs ? (o->type == OBJ_ZVSET ? zvsetScanReferenceCallback : zsetScanReferenceCallback)
+                                  : hashtableScanCallback,
+                    &data);
             }
         } while (cursor && maxiterations-- && data.sampled < opts->count);
     } else if (o->type == OBJ_SET) {
@@ -1405,6 +1454,23 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
             }
         }
         cursor = 0;
+    } else if (o->type == OBJ_ZVSET) {
+        /* Compact zvsets are small enough to return in one call. */
+        zvsetIterator it;
+        zvsetInitIterator(&it, objectGetVal(o));
+        const_sds entry;
+        while ((entry = zvsetNext(&it)) != NULL) {
+            size_t len;
+            const char *member = zvItemMember(entry, &len);
+            if (opts->use_pattern && !stringmatchlen(opts->pat, opts->patlen, member, len, 0)) continue;
+            sds item = sdsnewlen(member, len);
+            addScanDataItem(&result, (const char *)item, sdslen(item));
+            if (!opts->only_keys) {
+                item = zvItemFormatScore(entry);
+                addScanDataItem(&result, (const char *)item, sdslen(item));
+            }
+        }
+        cursor = 0;
     } else {
         serverPanic("Not handled encoding in SCAN.");
     }
@@ -1427,12 +1493,36 @@ void scanGenericCommandWithOptions(client *c, robj *o, unsigned long long cursor
         addReplyBulkLongLong(c, cursor);
     }
 
-    addReplyArrayLen(c, vectorLen(&result));
-    for (uint32_t i = 0; i < vectorLen(&result); i++) {
-        stringRef *key = vectorGet(&result, i);
-        addReplyBulkCBuffer(c, key->buf, key->len);
-        if (free_callback) {
-            free_callback((sds)(key->buf));
+    if (use_item_refs) {
+        addReplyArrayLen(c, (long)vectorLen(&result) * (opts->only_keys ? 1 : 2));
+        for (uint32_t i = 0; i < vectorLen(&result); i++) {
+            if (o->type == OBJ_ZVSET) {
+                const_sds item = *(const_sds *)vectorGet(&result, i);
+                size_t len;
+                const char *member = zvItemMember(item, &len);
+                addReplyBulkCBuffer(c, member, len);
+                if (opts->only_keys) continue;
+                char buf[ZVSET_SCORE_BUFLEN];
+                size_t score_len = zvItemFormatScoreBuf(item, buf);
+                addReplyBulkCBuffer(c, buf, score_len);
+                continue;
+            }
+            OrderedIndexItem *item = *(OrderedIndexItem **)vectorGet(&result, i);
+            const char *element;
+            size_t len;
+            orderedIndexItemGetElement(item, &element, &len);
+            addReplyBulkCBuffer(c, element, len);
+            if (opts->only_keys) continue;
+            char buf[MAX_D2STRING_CHARS];
+            int score_len = d2string(buf, sizeof(buf), orderedIndexItemGetScore(item));
+            addReplyBulkCBuffer(c, buf, score_len);
+        }
+    } else {
+        addReplyArrayLen(c, vectorLen(&result));
+        for (uint32_t i = 0; i < vectorLen(&result); i++) {
+            stringRef *key = vectorGet(&result, i);
+            addReplyBulkCBuffer(c, key->buf, key->len);
+            if (free_callback) free_callback((sds)(key->buf));
         }
     }
 
@@ -1731,6 +1821,7 @@ void copyCommand(client *c) {
     case OBJ_HASH: newobj = hashTypeDup(o); break;
     case OBJ_STREAM: newobj = streamDup(o); break;
     case OBJ_PATH_HASH: newobj = pathHashTypeDup(o); break;
+    case OBJ_ZVSET: newobj = zvsetDup(o); break;
     case OBJ_MODULE:
         newobj = moduleTypeDupOrReply(c, key, newkey, dst->id, o);
         if (!newobj) return;
@@ -1812,14 +1903,15 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 /* Swap two databases at runtime so that all clients will magically see
  * the new database even if already connected. Note that the client
  * structure c->db points to a given DB, so we need to be smarter and
- * swap the underlying referenced structures, otherwise we would need
+ * swap the underlying referenced structures; otherwise, we would need
  * to fix all the references to the DB structure.
  *
- * Returns C_ERR if at least one of the DB ids are out of range, otherwise
+ * Returns C_ERR if at least one of the DB ids are out of range; otherwise,
  * C_OK is returned. */
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+    bgIteration_swapdb(id1, id2);
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;
@@ -1847,6 +1939,13 @@ int dbSwapDatabases(int id1, int id2) {
     db2->keys_with_volatile_items = aux.keys_with_volatile_items;
     copyDbExpiry(db2, &aux);
 
+    /* Swap uncommitted key tracking so it stays consistent with the key data. */
+    db1->uncommitted_keys = db2->uncommitted_keys;
+    db1->dirty_repl_offset = db2->dirty_repl_offset;
+
+    db2->uncommitted_keys = aux.uncommitted_keys;
+    db2->dirty_repl_offset = aux.dirty_repl_offset;
+
     /* Now we need to handle clients blocked on lists: as an effect
      * of swapping the two DBs, a client that was waiting for list
      * X in a given DB, may now actually be unblocked if X happens
@@ -1858,6 +1957,7 @@ int dbSwapDatabases(int id1, int id2) {
      * if needed. */
     scanDatabaseForReadyKeys(db1);
     scanDatabaseForReadyKeys(db2);
+    if (!replyBlockingSignalFlushedDb(1)) trackingInvalidateKeysOnFlush(1);
     return C_OK;
 }
 
@@ -1865,10 +1965,15 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    /* The old main DB stops being the active keyspace here. Synchronously tear
+     * down any background iterators (e.g. a forkless save) borrowing live
+     * references into it, before the old keyspace is handed off to be freed. */
+    bgIteration_flushall();
+
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);
-        if (server.db[i] == NULL) server.db[i] = createDatabase(i);
+        if (server.db[i] == NULL) createDatabaseIfNeeded(i);
         serverDb aux = *server.db[i];
         serverDb *activedb = server.db[i], *newdb = tempDb[i];
 
@@ -1891,6 +1996,13 @@ void swapMainDbWithTempDb(serverDb **tempDb) {
         newdb->expires = aux.expires;
         newdb->keys_with_volatile_items = aux.keys_with_volatile_items;
         copyDbExpiry(newdb, &aux);
+
+        /* Swap uncommitted key tracking so it stays consistent with the key data. */
+        activedb->uncommitted_keys = newdb->uncommitted_keys;
+        activedb->dirty_repl_offset = newdb->dirty_repl_offset;
+
+        newdb->uncommitted_keys = aux.uncommitted_keys;
+        newdb->dirty_repl_offset = aux.dirty_repl_offset;
 
         /* Now we need to handle clients blocked on lists: as an effect
          * of swapping the two DBs, a client that was waiting for list
@@ -1953,11 +2065,11 @@ int removeExpire(serverDb *db, robj *key) {
 }
 
 /* Set an expire to the specified key. If the expire is set in the context
- * of a user calling a command 'c' is the client, otherwise 'c' is set
+ * of a user calling a command 'c' is the client; otherwise 'c' is set
  * to NULL. The 'when' parameter is the absolute unix time in milliseconds
  * after which the key will no longer be considered valid.
  *
- * This functions may reallocate the value. The new allocation is returned and
+ * This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. */
 robj *setExpire(client *c, serverDb *db, robj *key, long long when) {
     /* TODO: Add val as a parameter to this function, to avoid looking it up. */
@@ -2282,7 +2394,7 @@ static int dbExpandSkipSlot(int slot) {
 }
 
 /*
- * This functions increases size of the main/expires db to match desired number.
+ * This function increases size of the main/expires db to match desired number.
  * In cluster mode resizes all individual dictionaries for slots that this node owns.
  *
  * Based on the parameter `try_expand`, appropriate dict expand API is invoked.
@@ -2414,6 +2526,15 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
         first = 0;
         if (spec->begin_search_type == KSPEC_BS_INDEX) {
             first = spec->bs.index.pos;
+            /* The optional arguments holding this spec's keys were omitted, e.g.
+             * PFMERGE with no source keys. Like a missing keyword, the spec matches
+             * nothing, instead of invalidating the keys found by the other specs.
+             * An incomplete spec still defers to the getkeys callback, which may
+             * find keys elsewhere. */
+            if (first >= argc) {
+                if (spec->flags & CMD_KEY_INCOMPLETE) goto invalid_spec;
+                continue;
+            }
         } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
             int start_index =
                 spec->bs.keyword.startfrom > 0 ? spec->bs.keyword.startfrom : argc + spec->bs.keyword.startfrom;
@@ -2449,7 +2570,7 @@ int getKeysUsingKeySpecs(struct serverCommand *cmd, robj **argv, int argc, int s
         } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
             step = spec->fk.keynum.keystep;
             long long numkeys;
-            if (spec->fk.keynum.keynumidx >= argc) goto invalid_spec;
+            if (spec->fk.keynum.keynumidx >= argc - first) goto invalid_spec;
 
             sds keynum_str = objectGetVal(argv[first + spec->fk.keynum.keynumidx]);
             if (!string2ll(keynum_str, sdslen(keynum_str), &numkeys) || numkeys < 0) {
@@ -2707,7 +2828,7 @@ int getKeysUsingLegacyRangeSpec(struct serverCommand *cmd, robj **argv, int argc
  * table, according to the command name in argv[0].
  *
  * This function uses the command table if a command-specific helper function
- * is not required, otherwise it calls the command-specific function. */
+ * is not required; otherwise, it calls the command-specific function. */
 int getKeysFromCommand(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     if (cmd->flags & CMD_MODULE_GETKEYS) {
         return moduleGetCommandKeysViaAPI(cmd, argv, argc, result);
@@ -2744,15 +2865,17 @@ int genericGetKeys(int storeKeyOfs,
                    int argc,
                    getKeysResult *result) {
     int i, num;
+    long long ll;
     keyReference *keys;
+    sds numstr = objectGetVal(argv[keyCountOfs]);
 
-    num = atoi(objectGetVal(argv[keyCountOfs]));
     /* Sanity check. Don't return any key if the command is going to
-     * reply with syntax error. (no input keys). */
-    if (num < 1 || num > (argc - firstKeyOfs) / keyStep) {
+     * reply with an error: a key count it can't parse, or no input keys. */
+    if (!string2ll(numstr, sdslen(numstr), &ll) || ll < 1 || ll > (argc - firstKeyOfs) / keyStep) {
         result->numkeys = 0;
         return 0;
     }
+    num = (int)ll;
 
     int numkeys = storeKeyOfs ? num + 1 : num;
     keys = getKeysPrepareResult(result, numkeys);
@@ -2779,6 +2902,11 @@ int genericGetKeys(int storeKeyOfs,
 int sintercardGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     UNUSED(cmd);
     return genericGetKeys(0, 1, 2, 1, argv, argc, result);
+}
+
+int msetexGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    UNUSED(cmd);
+    return genericGetKeys(0, 1, 2, 2, argv, argc, result);
 }
 
 int zunionInterDiffStoreGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
@@ -2817,6 +2945,16 @@ int zmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult
 }
 
 int bzmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    UNUSED(cmd);
+    return genericGetKeys(0, 2, 3, 1, argv, argc, result);
+}
+
+int zvmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
+    UNUSED(cmd);
+    return genericGetKeys(0, 1, 2, 1, argv, argc, result);
+}
+
+int bzvmpopGetKeys(struct serverCommand *cmd, robj **argv, int argc, getKeysResult *result) {
     UNUSED(cmd);
     return genericGetKeys(0, 2, 3, 1, argv, argc, result);
 }

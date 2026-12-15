@@ -31,6 +31,8 @@
 #include "hashtable.h"
 #include "server.h"
 #include "ordered_index.h"
+#include "zvset.h"
+#include "fbtree.h"
 #include "serverassert.h"
 #include "functions.h"
 #include "intset.h" /* Compact integer set structure */
@@ -375,7 +377,7 @@ static bool shouldEmbedStringObject(size_t val_len, const_sds key, long long exp
     return size <= 128;
 }
 
-/* Create a string object with EMBSTR encoding if it is small, otherwise RAW encoding */
+/* Create a string object with EMBSTR encoding if it is small; otherwise, RAW encoding */
 robj *createStringObject(const char *ptr, size_t len) {
     if (shouldEmbedStringObject(len, NULL, EXPIRY_NONE))
         return createEmbeddedStringObject(ptr, len);
@@ -446,7 +448,7 @@ mstime_t objectGetExpire(const robj *o) {
     }
 }
 
-/* This functions may reallocate the value. The new allocation is returned and
+/* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
 robj *objectSetExpire(robj *o, long long expire) {
@@ -490,7 +492,7 @@ void objectUnembedVal(robj *o) {
     o->val_ptr = new_val;
 }
 
-/* This functions may reallocate the value. The new allocation is returned and
+/* This function may reallocate the value. The new allocation is returned and
  * the old object's reference counter is decremented and possibly freed. Use the
  * returned object instead of 'o' after calling this function. */
 robj *objectSetKeyAndExpire(robj *o, const_sds key, long long expire) {
@@ -683,6 +685,24 @@ robj *createZsetListpackObject(void) {
     return o;
 }
 
+/* The object encoding of every zvset is OBJ_ENCODING_BTREE; the zvset
+ * itself tracks whether it is compact or a btree (zvsetIsCompact()),
+ * since it converts inside its own operations. */
+robj *createZvsetObject(uint8_t dimensions) {
+    return createZvsetObjectFrom(zvsetCreate(dimensions));
+}
+
+robj *createZvsetObjectFrom(zvset *zs) {
+    robj *o = createObject(OBJ_ZVSET, zs);
+    objectSetEncoding(o, OBJ_ENCODING_BTREE);
+    return o;
+}
+
+unsigned long zvsetObjectLength(const robj *zobj) {
+    serverAssert(objectGetType(zobj) == OBJ_ZVSET);
+    return zvsetLength(objectGetVal(zobj));
+}
+
 robj *createStreamObject(void) {
     stream *s = streamNew();
     robj *o = createObject(OBJ_STREAM, s);
@@ -736,6 +756,13 @@ void freeZsetObject(robj *o) {
     }
 }
 
+void freeZvsetObject(robj *o) {
+    switch (objectGetEncoding(o)) {
+    case OBJ_ENCODING_BTREE: zvsetRelease(objectGetVal(o)); break;
+    default: serverPanic("Unknown zvset encoding");
+    }
+}
+
 void freeHashObject(robj *o) {
     switch (objectGetEncoding(o)) {
     case OBJ_ENCODING_HASHTABLE:
@@ -781,6 +808,7 @@ void decrRefCount(robj *o) {
             case OBJ_MODULE: freeModuleObject(o); break;
             case OBJ_STREAM: freeStreamObject(o); break;
             case OBJ_PATH_HASH: freePathHashObject(o); break;
+            case OBJ_ZVSET: freeZvsetObject(o); break;
             default: serverPanic("Unknown object type"); break;
             }
         }
@@ -882,6 +910,28 @@ void dismissZsetObject(robj *o, size_t size_hint) {
 }
 
 /* See dismissObject() */
+void dismissZvsetObject(robj *o, size_t size_hint) {
+    if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
+        zvset *zs = objectGetVal(o);
+        unsigned long len = zvsetLength(zs);
+        serverAssert(len != 0);
+        if (zvsetIsCompact(zs)) {
+            if (size_hint / len >= server.page_size) {
+                for (uint32_t i = 0; i < zs->count; i++) dismissSds(zs->items[i]);
+            }
+            dismissMemory(zs->items, zmalloc_size(zs->items));
+            return;
+        }
+        if (size_hint / len >= server.page_size) {
+            fbtreeDismissMemory(zs->tree);
+        }
+        dismissHashtable(zs->ht);
+    } else {
+        serverPanic("Unknown zvset encoding type");
+    }
+}
+
+/* See dismissObject() */
 void dismissHashObject(robj *o, size_t size_hint) {
     if (objectGetEncoding(o) == OBJ_ENCODING_HASHTABLE) {
         hashtable *ht = objectGetVal(o);
@@ -954,6 +1004,7 @@ void dismissObject(robj *o, size_t size_hint) {
     case OBJ_ZSET: dismissZsetObject(o, size_hint); break;
     case OBJ_HASH: dismissHashObject(o, size_hint); break;
     case OBJ_STREAM: dismissStreamObject(o, size_hint); break;
+    case OBJ_ZVSET: dismissZvsetObject(o, size_hint); break;
     default: break;
     }
 #else
@@ -1138,7 +1189,7 @@ int collateStringObjects(const robj *a, const robj *b) {
 }
 
 /* Equal string objects return 1 if the two objects are the same from the
- * point of view of a string comparison, otherwise 0 is returned. Note that
+ * point of view of a string comparison; otherwise, 0 is returned. Note that
  * this function is faster than checking for (compareStringObject(a,b) == 0)
  * because it can perform some more optimization. */
 int equalStringObjects(robj *a, robj *b) {
@@ -1300,6 +1351,7 @@ int getPositiveLongFromObjectOrReply(client *c, robj *o, long *target, const cha
     }
 }
 
+
 int getIntFromObjectOrReply(client *c, robj *o, int *target, const char *msg) {
     long value;
 
@@ -1323,6 +1375,13 @@ char *strEncoding(int encoding) {
     case OBJ_ENCODING_PATH_HASH: return "pathhash";
     default: return "unknown";
     }
+}
+
+/* Encoding name reported for o. A zvset tracks its own representation
+ * (see createZvsetObject()). */
+const char *objectEncodingName(robj *o) {
+    if (objectGetType(o) == OBJ_ZVSET) return zvsetEncodingName(objectGetVal(o));
+    return strEncoding(objectGetEncoding(o));
 }
 
 /* =========================== Memory introspection ========================= */
@@ -1401,6 +1460,12 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
         } else {
             serverPanic("Unknown sorted set encoding");
         }
+    } else if (objectGetType(o) == OBJ_ZVSET) {
+        if (objectGetEncoding(o) == OBJ_ENCODING_BTREE) {
+            asize += zvsetAllocSize(objectGetVal(o), sample_size);
+        } else {
+            serverPanic("Unknown zvset encoding");
+        }
     } else if (objectGetType(o) == OBJ_HASH) {
         if (objectGetEncoding(o) == OBJ_ENCODING_LISTPACK) {
             asize += zmalloc_size(objectGetVal(o));
@@ -1408,7 +1473,13 @@ size_t objectComputeSize(robj *key, robj *o, size_t sample_size, int dbid) {
             hashtable *ht = objectGetVal(o);
             hashtableIterator iter;
             vset *volatile_fields = hashtableMetadata(ht);
-            hashtableInitIterator(&iter, ht, 0);
+            /* Skip entry validation: fields that have logically expired but
+             * have not been reaped yet still occupy memory, so they must be
+             * sampled like any other entry. hashtableSize() counts them, so
+             * sampling only live fields would also skew the extrapolation.
+             * This also keeps the measurement independent of expiry
+             * evaluation, which consults server state. */
+            hashtableInitIterator(&iter, ht, HASHTABLE_ITER_SKIP_VALIDATION);
             void *next;
 
             asize += hashtableMemUsage(ht);
@@ -1513,7 +1584,6 @@ void freeMemoryOverheadData(struct serverMemOverhead *mh) {
  * information used for the MEMORY OVERHEAD and INFO command. The returned
  * structure pointer should be freed calling freeMemoryOverheadData(). */
 struct serverMemOverhead *getMemoryOverheadData(void) {
-    int j;
     size_t mem_total = 0;
     size_t mem = 0;
     size_t zmalloc_used = zmalloc_used_memory();
@@ -1573,8 +1643,9 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
 
     mem = 0;
     if (server.aof_state != AOF_OFF) {
-        mem += sdsAllocSize(server.aof_buf);
+        mem += sdsAllocSize(server.aof_buf) + sdsAllocSize(server.aof_retry_buf);
     }
+    mem += server.aof_bio_flush_buf_alloc;
     mh->aof_buffer = mem;
     mem_total += mem;
 
@@ -1584,15 +1655,13 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     mh->functions_caches = functionsMemoryOverhead();
     mem_total += mh->functions_caches;
 
-    for (j = 0; j < server.dbnum; j++) {
-        serverDb *db = server.db[j];
-        if (db == NULL) continue;
-
+    serverDb *db;
+    forEachCreatedDb(db) {
         unsigned long long keyscount = kvstoreSize(db->keys);
 
         mh->total_keys += keyscount;
         mh->db = zrealloc(mh->db, sizeof(mh->db[0]) * (mh->num_dbs + 1));
-        mh->db[mh->num_dbs].dbid = j;
+        mh->db[mh->num_dbs].dbid = db->id;
 
         mem = kvstoreMemUsage(db->keys) + keyscount * sizeof(robj);
         mh->db[mh->num_dbs].overhead_ht_main = mem;
@@ -1613,8 +1682,12 @@ struct serverMemOverhead *getMemoryOverheadData(void) {
     }
 
     mh->overhead_total = mem_total;
-    mh->dataset = zmalloc_used - mem_total;
-    mh->peak_perc = (float)zmalloc_used * 100 / mh->peak_allocated;
+    /* Overhead estimates (e.g. incremental client memory tracking, shared
+     * objects attributed per client, or non-atomic cross-thread zmalloc reads)
+     * can transiently or structurally exceed zmalloc_used; clamp to 0 to avoid
+     * unsigned size_t underflow in dataset, dataset_perc, and bytes_per_key. */
+    mh->dataset = zmalloc_used > mem_total ? zmalloc_used - mem_total : 0;
+    mh->peak_perc = mh->peak_allocated ? (float)zmalloc_used * 100 / mh->peak_allocated : 0;
 
     /* Metrics computed after subtracting the startup memory from
      * the total memory. */
@@ -1797,6 +1870,18 @@ uint8_t objectGetLFUFrequency(robj *o) {
     return freq;
 }
 
+/* Return the LFU frequency WITHOUT maintaining the value.
+ * In most cases, every time the LFU is read, the value should be maintained
+ * with the decay applied (objectGetLFUFrequency).  However in special cases
+ * where we want to avoid changing the memory (like a background thread or a
+ * forked save) use this instead. */
+uint8_t objectGetLFUFrequencyReadOnly(const robj *o) {
+    uint8_t freq;
+    lfu_getFrequency(objectGetLRU(o), &freq);
+    return freq;
+}
+
+
 /* Return the LRU idle time for an object. */
 uint32_t objectGetLRUIdleSecs(robj *o) {
     return lru_getIdleSecs(objectGetLRU(o));
@@ -1867,7 +1952,7 @@ void objectCommand(client *c) {
         addReplyLongLong(c, objectGetRefcount(o));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "encoding") && c->argc == 3) {
         if ((o = objectCommandLookupOrReply(c, c->argv[2], shared.null[c->resp])) == NULL) return;
-        addReplyBulkCString(c, strEncoding(objectGetEncoding(o)));
+        addReplyBulkCString(c, objectEncodingName(o));
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "idletime") && c->argc == 3) {
         if ((o = objectCommandLookupOrReply(c, c->argv[2], shared.null[c->resp])) == NULL) return;
         if (server.maxmemory_policy & MAXMEMORY_FLAG_LFU) {

@@ -14,7 +14,8 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "fbtree.h"
-#include "endianconv.h"
+#include "sortable_score.h"
+#include <math.h>
 
 static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
               "OrderedIndexIterator must be large enough to hold fbtreeIterator");
@@ -22,46 +23,11 @@ static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
 #define SCORE_SIZE 8 /* Normalized score prefix size */
 
 /* Forward declarations for range seek helpers. */
-static void seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int inclusive);
-static void skipElements(fbtreeIterator *fbt_iter, long count, int reverse);
 static sds packLexBound(uint64_t score_prefix, const_sds element);
-
-/* ==========================================================================
- * Score Normalization
- * Converts IEEE 754 double to a sortable 8-byte big-endian representation.
- * Lexicographic byte comparison matches numeric order after transformation.
- * ========================================================================== */
-
-static inline uint64_t scoreToSortable(double score) {
-    /* Collapse IEEE negative zero into positive zero: the two compare equal
-     * numerically but differ in bit pattern, and equal scores must map to a
-     * single tree key for score-range comparisons to match. */
-    if (score == 0.0) score = 0.0;
-    uint64_t bits;
-    memcpy(&bits, &score, sizeof(bits));
-    if (bits & (1ULL << 63)) {
-        bits = ~bits;
-    } else {
-        bits ^= (1ULL << 63);
-    }
-    return htonu64(bits);
-}
-
-static inline double sortableToScore(uint64_t be) {
-    uint64_t bits = ntohu64(be);
-    if (bits & (1ULL << 63)) {
-        bits ^= (1ULL << 63);
-    } else {
-        bits = ~bits;
-    }
-    double score;
-    memcpy(&score, &bits, sizeof(score));
-    return score;
-}
 
 /* Pack score and element into sds: [8-byte sortable score][element] */
 static sds packScoreElement(double score, const char *ele, size_t ele_len) {
-    uint64_t sortable = scoreToSortable(score);
+    uint64_t sortable = sortableScoreEncode(score);
     size_t total = SCORE_SIZE + ele_len;
     sds packed = sdsnewlen(NULL, total);
     memcpy(packed, &sortable, SCORE_SIZE);
@@ -77,7 +43,7 @@ static inline const char *unpackElement(const_sds packed, size_t *len) {
 static inline double unpackScore(const_sds packed) {
     uint64_t sortable;
     memcpy(&sortable, packed, SCORE_SIZE);
-    return sortableToScore(sortable);
+    return sortableScoreDecode(sortable);
 }
 
 /* ==========================================================================
@@ -131,7 +97,7 @@ OrderedIndexItem *orderedIndexItemCreate(double score, const char *ele, size_t l
 }
 
 void orderedIndexItemSetScore(OrderedIndexItem *item, double score) {
-    uint64_t sortable = scoreToSortable(score);
+    uint64_t sortable = sortableScoreEncode(score);
     memcpy((char *)item, &sortable, SCORE_SIZE);
 }
 
@@ -158,9 +124,16 @@ static void rangeDeleteCallback(sds item, void *ctx) {
     }
 }
 
+/* A NaN bound compares false against every score, so such a range is empty;
+ * sortableScoreEncode would otherwise map it beyond one of the infinities. */
+static inline bool scoreRangeIsEmpty(double min, double max, bool min_ex, bool max_ex) {
+    return isnan(min) || isnan(max) || min > max || (min == max && (min_ex || max_ex));
+}
+
 unsigned long orderedIndexDeleteRangeByScore(OrderedIndex *oi, double min, double max, bool min_ex, bool max_ex, OrderedIndexOnDelete on_delete, void *privdata) {
-    uint64_t min_sortable = scoreToSortable(min);
-    uint64_t max_sortable = scoreToSortable(max);
+    if (scoreRangeIsEmpty(min, max, min_ex, max_ex)) return 0;
+    uint64_t min_sortable = sortableScoreEncode(min);
+    uint64_t max_sortable = sortableScoreEncode(max);
     rangeDeleteArgs args = {on_delete, privdata};
     return fbtreeDeleteRangeByScore((fbtreeIndex *)oi, (const char *)&min_sortable, (const char *)&max_sortable, min_ex, max_ex, rangeDeleteCallback, &args);
 }
@@ -170,10 +143,93 @@ unsigned long orderedIndexDeleteRangeByIndex(OrderedIndex *oi, unsigned long sta
     return fbtreeDeleteRangeByRank((fbtreeIndex *)oi, start, end, rangeDeleteCallback, &args);
 }
 
+/* True if the index holds more than one score, so lex matches may not be contiguous. */
+static bool hasMixedScores(fbtreeIndex *fbt) {
+    return memcmp(fbtreePeekMin(fbt), fbtreePeekMax(fbt), SCORE_SIZE) != 0;
+}
+
+/* The listpack's early exits (zzlIsInLexRange): false if the range can't match anything. */
+static bool lexRangeMayMatch(fbtreeIndex *fbt, zlexrangespec *range) {
+    int cmp = zsetLexCompare(range->min, sdslen(range->min), range->max);
+    if (cmp > 0 || (cmp == 0 && (range->minex || range->maxex))) return false;
+
+    const char *ele;
+    size_t len;
+    orderedIndexItemGetElement((const OrderedIndexItem *)fbtreePeekMax(fbt), &ele, &len);
+    if (!zsetLexGteMin(ele, len, range)) return false;
+    orderedIndexItemGetElement((const OrderedIndexItem *)fbtreePeekMin(fbt), &ele, &len);
+    return zsetLexLteMax(ele, len, range);
+}
+
+/* Rank of the last element of a lex range on a mixed-score index, matching
+ * zzlLastInLexRange: the last element <= max, if it is >= min. O(N). */
+static bool lexRangeLastRankMixedScores(fbtreeIndex *fbt, const_sds min, const_sds max, bool min_ex, bool max_ex, unsigned long *last) {
+    zlexrangespec range = {.min = (sds)min, .max = (sds)max, .minex = min_ex, .maxex = max_ex};
+    if (!lexRangeMayMatch(fbt, &range)) return false;
+
+    fbtreeIterator iter;
+    fbtreeInitIterator(&iter, fbt);
+    unsigned long rank = fbtreeLength(fbt);
+    fbtreeSeekToRank(&iter, rank);
+    bool found = false;
+    const_sds item;
+    while ((item = fbtreePrev(&iter)) != NULL) {
+        rank--;
+        const char *ele;
+        size_t len;
+        orderedIndexItemGetElement((const OrderedIndexItem *)item, &ele, &len);
+        if (zsetLexLteMax(ele, len, &range)) {
+            found = zsetLexGteMin(ele, len, &range);
+            *last = rank;
+            break;
+        }
+    }
+    fbtreeResetIterator(&iter);
+    return found;
+}
+
+/* Rank range of a lex range on a mixed-score index, matching the listpack: the
+ * run from the first element >= min up to the first element after it > max.
+ * Returns false if the range is empty. With end NULL it stops at the start. O(N). */
+static bool lexRangeRanksMixedScores(fbtreeIndex *fbt, const_sds min, const_sds max, bool min_ex, bool max_ex, unsigned long *start, unsigned long *end) {
+    zlexrangespec range = {.min = (sds)min, .max = (sds)max, .minex = min_ex, .maxex = max_ex};
+    if (!lexRangeMayMatch(fbt, &range)) return false;
+
+    const char *ele;
+    size_t len;
+    fbtreeIterator iter;
+    fbtreeInitIterator(&iter, fbt);
+    bool found = false;
+    unsigned long rank = 0;
+    const_sds item;
+    while ((item = fbtreeNext(&iter)) != NULL) {
+        orderedIndexItemGetElement((const OrderedIndexItem *)item, &ele, &len);
+        if (found) {
+            if (!zsetLexLteMax(ele, len, &range)) break;
+            *end = rank;
+        } else if (zsetLexGteMin(ele, len, &range)) {
+            if (!zsetLexLteMax(ele, len, &range)) break;
+            found = true;
+            *start = rank;
+            if (!end) break;
+            *end = rank;
+        }
+        rank++;
+    }
+    fbtreeResetIterator(&iter);
+    return found;
+}
+
 unsigned long orderedIndexDeleteRangeByLex(OrderedIndex *oi, const_sds min, const_sds max, bool min_ex, bool max_ex, OrderedIndexOnDelete on_delete, void *privdata) {
     fbtreeIndex *fbt = (fbtreeIndex *)oi;
     if (fbtreeLength(fbt) == 0) return 0;
     if (max == shared.minstring || min == shared.maxstring) return 0;
+
+    if (hasMixedScores(fbt)) {
+        unsigned long start, end;
+        if (!lexRangeRanksMixedScores(fbt, min, max, min_ex, max_ex, &start, &end)) return 0;
+        return orderedIndexDeleteRangeByIndex(oi, start, end, on_delete, privdata);
+    }
 
     const_sds first = fbtreePeekMin(fbt);
     if (!first) return 0;
@@ -259,13 +315,14 @@ double orderedIndexItemGetScore(const OrderedIndexItem *item) {
 
 unsigned long orderedIndexCountScoreRange(const OrderedIndex *oi, double min, double max, bool min_ex, bool max_ex) {
     fbtreeIndex *fbt = (fbtreeIndex *)oi;
+    if (scoreRangeIsEmpty(min, max, min_ex, max_ex)) return 0;
 
     /* Convert the double bounds to the big-endian sortable score prefix used as
      * the tree key, then count in one shared descent. Boundary inclusivity is
      * resolved at the leaf by fbtreeCountRangeByScore (min_ex/max_ex), so no
      * next-representable-score nudging is needed here. */
-    uint64_t lo = scoreToSortable(min);
-    uint64_t hi = scoreToSortable(max);
+    uint64_t lo = sortableScoreEncode(min);
+    uint64_t hi = sortableScoreEncode(max);
     return fbtreeCountRangeByScore(fbt, (const char *)&lo, (const char *)&hi, min_ex, max_ex);
 }
 
@@ -276,6 +333,11 @@ unsigned long orderedIndexCountLexRange(const OrderedIndex *oi, const_sds min, c
 
     if (min == shared.minstring && max == shared.maxstring) return len;
     if (max == shared.minstring || min == shared.maxstring) return 0;
+
+    if (hasMixedScores(fbt)) {
+        unsigned long start, end;
+        return lexRangeRanksMixedScores(fbt, min, max, min_ex, max_ex, &start, &end) ? end - start + 1 : 0;
+    }
 
     const_sds first = fbtreePeekMin(fbt);
     if (!first) return 0;
@@ -331,15 +393,16 @@ unsigned long orderedIndexCountLexRange(const OrderedIndex *oi, const_sds min, c
  *     that is in range (<= max, honoring inclusive/exclusive).
  *
  * 'packed' is the [score][element] boundary to seek to; 'inclusive' means the
- * boundary element itself is in range.
+ * boundary element itself is in range. Returns the cursor position, the number
+ * of elements before it.
  *
  * fbtreeSeekToValue lands the cursor on the first element >= packed, i.e. the
  * element fbtreeNext() would return. Two of the four (direction, inclusivity)
  * cases need a one-element nudge from there; the other two are already correct.
  * The nudge peeks the boundary element with fbtreeNext, then either keeps it
  * consumed (exact match) or steps back O(1) with fbtreePrev (no re-seek). */
-static void seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int inclusive) {
-    fbtreeSeekToValue(packed, fbt_iter);
+static long seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int inclusive) {
+    long rank = fbtreeSeekToValue(packed, fbt_iter);
 
     if (!reverse && !inclusive) {
         /* Forward + exclusive: peek the first element >= bound. If it IS the
@@ -347,30 +410,28 @@ static void seekForBound(fbtreeIterator *fbt_iter, sds packed, int reverse, int 
          * (the bound is excluded). If it is already past the bound, step back so
          * fbtreeNext() returns it. */
         const_sds pos = fbtreeNext(fbt_iter);
-        if (pos != NULL && sdscmp(pos, packed) != 0) fbtreePrev(fbt_iter);
+        if (pos != NULL && sdscmp(pos, packed) != 0) {
+            fbtreePrev(fbt_iter);
+        } else if (pos != NULL) {
+            rank++;
+        }
     } else if (reverse && inclusive) {
         /* Reverse + inclusive: peek the first element >= bound. If it IS the
          * bound, leave it consumed so fbtreePrev() returns the bound. If it is
          * past the bound (bound absent), step back so fbtreePrev() returns the
          * last element < bound. */
         const_sds pos = fbtreeNext(fbt_iter);
-        if (pos != NULL && sdscmp(pos, packed) != 0) fbtreePrev(fbt_iter);
+        if (pos != NULL && sdscmp(pos, packed) != 0) {
+            fbtreePrev(fbt_iter);
+        } else if (pos != NULL) {
+            rank++;
+        }
     }
     /* Forward + inclusive: cursor already on the first element >= bound, which is
      * exactly what fbtreeNext() should return. No adjustment needed. */
     /* Reverse + exclusive: cursor on the first element >= bound, so fbtreePrev()
      * returns the element just before it -- the last element < bound. No adjustment. */
-}
-
-/* Skip N elements in the given direction. */
-static void skipElements(fbtreeIterator *fbt_iter, long count, int reverse) {
-    for (long i = 0; i < count; i++) {
-        if (reverse) {
-            if (fbtreePrev(fbt_iter) == NULL) return;
-        } else {
-            if (fbtreeNext(fbt_iter) == NULL) return;
-        }
-    }
+    return rank;
 }
 
 /* Pack a lex element with a score prefix for seeking. */
@@ -422,23 +483,23 @@ void orderedIndexSeekToScoreRange(OrderedIndexIterator *iter, double min, double
     fbtreeIndex *fbt = fbtreeIteratorGetIndex(fbt_iter);
     if (!fbt) return;
 
-    if (min > max || (min == max && (min_ex || max_ex))) {
+    if (scoreRangeIsEmpty(min, max, min_ex, max_ex)) {
         fbtreeResetIterator(fbt_iter);
         return;
     }
 
     uint64_t sortable;
     if (offset >= 0) {
-        sortable = scoreToSortable(min);
+        sortable = sortableScoreEncode(min);
         if (min_ex) {
-            /* Next representable score: scoreToSortable is order-preserving, so
+            /* Next representable score: sortableScoreEncode is order-preserving, so
              * +1 in native byte order is nextafter(score, +inf). */
             uint64_t native = ntohu64(sortable);
             native++;
             sortable = htonu64(native);
         }
     } else {
-        sortable = scoreToSortable(max);
+        sortable = sortableScoreEncode(max);
         if (!max_ex) {
             /* Next representable score — seek past max so prev() returns it. */
             uint64_t native = ntohu64(sortable);
@@ -481,7 +542,6 @@ void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const
 
     /* Get score prefix from first element (all share same score in lex zsets) */
     const_sds first = fbtreePeekMin(fbt);
-    if (!first) return;
     uint64_t score_prefix;
     memcpy(&score_prefix, first, SCORE_SIZE);
 
@@ -490,35 +550,86 @@ void orderedIndexSeekToLexRange(OrderedIndexIterator *iter, const_sds min, const
 
     /* A crossed sentinel bound (min is the positively infinite string or max
      * is the negatively infinite string) admits no elements; the sentinels
-     * are identity values whose bytes must never be packed as an element.
-     * Park the iterator where the first step in the iteration direction
-     * yields nothing. */
+     * are identity values whose bytes must never be packed as an element. */
     if (min == shared.maxstring || max == shared.minstring) {
-        fbtreeSeekToRank(fbt_iter, reverse ? 0 : len);
+        fbtreeResetIterator(fbt_iter);
         return;
     }
 
+    /* Mixed scores: start where the listpack starts; the caller stops at the far bound. */
+    if (hasMixedScores(fbt)) {
+        unsigned long start, last;
+        if (!reverse) {
+            if (!lexRangeRanksMixedScores(fbt, min, max, min_ex, max_ex, &start, NULL) || start + offset >= len) {
+                fbtreeResetIterator(fbt_iter);
+                return;
+            }
+            fbtreeSeekToRank(fbt_iter, start + offset);
+        } else {
+            long back = -(offset + 1);
+            if (!lexRangeLastRankMixedScores(fbt, min, max, min_ex, max_ex, &last) || (long)last < back) {
+                fbtreeResetIterator(fbt_iter);
+                return;
+            }
+            fbtreeSeekToRank(fbt_iter, last - back + 1);
+        }
+        return;
+    }
+
+    /* The offset is applied as rank arithmetic from the bound's position, so a
+     * large LIMIT offset costs one more descent rather than a walk; offsets 0
+     * and -1 leave the cursor where the bound seek put it. */
     if (!reverse) {
         /* Forward: seek to min bound */
+        long pos = 0;
         if (min == shared.minstring) {
             fbtreeSeekToRank(fbt_iter, 0);
         } else {
             sds packed = packLexBound(score_prefix, min);
-            seekForBound(fbt_iter, packed, 0, !min_ex);
+            pos = seekForBound(fbt_iter, packed, 0, !min_ex);
             sdsfree(packed);
         }
-        skipElements(fbt_iter, offset, 0);
+        /* next() must yield rank pos + offset. */
+        if ((unsigned long)pos + offset >= len) {
+            fbtreeResetIterator(fbt_iter);
+            return;
+        }
+        if (offset > 0) fbtreeSeekToRank(fbt_iter, pos + offset);
     } else {
         /* Reverse: seek to max bound */
+        long pos = len;
         if (max == shared.maxstring) {
             fbtreeSeekToRank(fbt_iter, len);
         } else {
             sds packed = packLexBound(score_prefix, max);
-            seekForBound(fbt_iter, packed, 1, !max_ex);
+            pos = seekForBound(fbt_iter, packed, 1, !max_ex);
             sdsfree(packed);
         }
-        skipElements(fbt_iter, -(offset + 1), 1);
+        /* prev() must yield rank pos - 1 - back; -(offset + 1) does not
+         * overflow for LONG_MIN. */
+        long back = -(offset + 1);
+        if (pos <= back) {
+            fbtreeResetIterator(fbt_iter);
+            return;
+        }
+        if (back > 0) fbtreeSeekToRank(fbt_iter, pos - back);
     }
+
+    /* The seek above honoured the near bound only. Like the score seek, detach
+     * when the first element the caller would get lies outside the far bound. */
+    const_sds item = reverse ? fbtreePeekPrev(fbt_iter) : fbtreePeekNext(fbt_iter);
+    bool in_range = false;
+    if (item != NULL) {
+        size_t ele_len;
+        const char *ele = unpackElement(item, &ele_len);
+        zlexrangespec range = {.min = (sds)min, .max = (sds)max, .minex = min_ex, .maxex = max_ex};
+        if (reverse) {
+            in_range = zsetLexGteMin(ele, ele_len, &range);
+        } else {
+            in_range = zsetLexLteMax(ele, ele_len, &range);
+        }
+    }
+    if (!in_range) fbtreeResetIterator(fbt_iter);
 }
 
 /* ==========================================================================
@@ -531,6 +642,10 @@ void orderedIndexDismissMemory(OrderedIndex *oi) {
 
 size_t orderedIndexEstimateStructureMemory(const OrderedIndex *oi) {
     return fbtreeEstimateStructureMemory((fbtreeIndex *)oi);
+}
+
+void orderedIndexSetCompactionAllowed(int allowed) {
+    fbtreeSetCompactionAllowed(allowed != 0);
 }
 
 /* ==========================================================================
@@ -568,6 +683,10 @@ unsigned long orderedIndexScanDefrag(OrderedIndex *oi, unsigned long cursor, Ord
 
 int orderedIndexGetHeight(const OrderedIndex *oi) {
     return (int)fbtreeHeight((const fbtreeIndex *)oi);
+}
+
+unsigned long orderedIndexGetNumLeaves(const OrderedIndex *oi) {
+    return fbtreeNumLeaves((const fbtreeIndex *)oi);
 }
 
 int orderedIndexVerifyIntegrity(const OrderedIndex *oi, char *errmsg, size_t errmsg_len) {

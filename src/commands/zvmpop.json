@@ -1,0 +1,84 @@
+{
+    "ZVMPOP": {
+        "summary": "Pops the first non-empty ZVSET among the keys.",
+        "complexity": "O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.",
+        "group": "sorted_set",
+        "since": "9.3.0",
+        "arity": -4,
+        "function": "zvmpopCommand",
+        "get_keys_function": "zvmpopGetKeys",
+        "command_flags": [
+            "WRITE"
+        ],
+        "acl_categories": [
+            "SLOW",
+            "SORTEDSET",
+            "WRITE"
+        ],
+        "key_specs": [
+            {
+                "flags": [
+                    "RW",
+                    "ACCESS",
+                    "DELETE"
+                ],
+                "begin_search": {
+                    "index": {
+                        "pos": 1
+                    }
+                },
+                "find_keys": {
+                    "keynum": {
+                        "keynumidx": 0,
+                        "firstkey": 1,
+                        "step": 1
+                    }
+                }
+            }
+        ],
+        "reply_schema": {
+            "oneOf": [
+                {
+                    "type": "array"
+                },
+                {
+                    "type": "null"
+                }
+            ]
+        },
+        "arguments": [
+            {
+                "name": "numkeys",
+                "type": "integer"
+            },
+            {
+                "name": "key",
+                "type": "key",
+                "key_spec_index": 0,
+                "multiple": true
+            },
+            {
+                "name": "where",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "min",
+                        "token": "MIN",
+                        "type": "pure-token"
+                    },
+                    {
+                        "name": "max",
+                        "token": "MAX",
+                        "type": "pure-token"
+                    }
+                ]
+            },
+            {
+                "name": "count",
+                "token": "COUNT",
+                "type": "integer",
+                "optional": true
+            }
+        ]
+    }
+}

@@ -40,6 +40,8 @@
 
 #include "server.h"
 #include "ordered_index.h"
+#include "zvset.h"
+#include "fbtree.h"
 #include "hashtable.h"
 #include "eval.h"
 #include "script.h"
@@ -452,6 +454,60 @@ static void defragZset(robj *ob) {
     }
 }
 
+/* Callback for fbtreeDefragScan — when a packed zvset item is
+ * relocated, update the companion hashtable's pointer to it. */
+static void defragZvsetItemCallback(sds old_item, sds new_item, void *privdata) {
+    hashtable *ht = privdata;
+    bool replaced = hashtableReplaceReallocatedEntry(ht, old_item, new_item);
+    serverAssert(replaced);
+    server.stat_active_defrag_scanned++;
+}
+
+static void scanLaterZvset(robj *ob, unsigned long *cursor) {
+    serverAssert(ob->type == OBJ_ZVSET && ob->encoding == OBJ_ENCODING_BTREE);
+    zvset *zs = (zvset *)objectGetVal(ob);
+    /* Compact zvsets are defragmented in one pass by defragZvset(). */
+    if (zvsetIsCompact(zs)) {
+        *cursor = 0;
+        return;
+    }
+    *cursor = fbtreeDefragScan(zs->tree, *cursor, defragZvsetItemCallback, zs->ht, activeDefragAlloc);
+}
+
+static void defragZvset(robj *ob) {
+    serverAssert(ob->type == OBJ_ZVSET && ob->encoding == OBJ_ENCODING_BTREE);
+    zvset *zs = (zvset *)objectGetVal(ob);
+
+    zvset *newzs;
+    if ((newzs = activeDefragAlloc(zs))) {
+        objectSetVal(ob, newzs);
+        zs = newzs;
+    }
+
+    if (zvsetIsCompact(zs)) {
+        /* At most zset-max-listpack-entries items: one pass. */
+        sds *newitems;
+        if (zs->items && (newitems = activeDefragAlloc(zs->items))) zs->items = newitems;
+        for (uint32_t i = 0; i < zs->count; i++) {
+            sds newitem;
+            if ((newitem = activeDefragSds(zs->items[i]))) zs->items[i] = newitem;
+        }
+        return;
+    }
+
+    hashtable *newtable;
+    if ((newtable = hashtableDefragTables(zs->ht, activeDefragAlloc))) zs->ht = newtable;
+
+    if (hashtableSize(zs->ht) > server.active_defrag_max_scan_fields)
+        defragLater(ob);
+    else {
+        unsigned long cursor = 0;
+        do {
+            cursor = fbtreeDefragScan(zs->tree, cursor, defragZvsetItemCallback, zs->ht, activeDefragAlloc);
+        } while (cursor != 0);
+    }
+}
+
 /* Defragment a hash object.
  *
  * Large hashtable-encoded hashes are deferred via `defrag_later`.
@@ -709,6 +765,12 @@ static void defragKey(defragKeysCtx *ctx, robj **elemref) {
         } else {
             serverPanic("Unknown sorted set encoding");
         }
+    } else if (ob->type == OBJ_ZVSET) {
+        if (ob->encoding == OBJ_ENCODING_BTREE) {
+            defragZvset(ob);
+        } else {
+            serverPanic("Unknown zvset encoding");
+        }
     } else if (ob->type == OBJ_HASH) {
         defragHash(ob);
     } else if (ob->type == OBJ_STREAM) {
@@ -740,9 +802,15 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
     hashtable *newclients, *clients = *clients_ref;
     robj *newchannel, *channel = *(robj **)hashtableMetadata(clients);
 
-    /* Try to defrag the channel name. */
-    serverAssert(channel->refcount == (int)hashtableSize(clients) + 1);
-    newchannel = activeDefragStringOb(channel);
+    /* Try to defrag the channel name. Besides the table and its subscribers, a
+     * queued reply can hold the channel when reply copy avoidance is in use, so
+     * only move it when nothing else holds it, and skip it this cycle otherwise. */
+    int expected_refcount = (int)hashtableSize(clients) + 1;
+    serverAssert(channel->refcount >= expected_refcount);
+    size_t allocation_size;
+    newchannel = NULL;
+    if (channel->refcount == expected_refcount)
+        newchannel = activeDefragStringObWithoutFree(channel, &allocation_size);
     if (newchannel) {
         *(robj **)hashtableMetadata(clients) = newchannel;
 
@@ -758,6 +826,8 @@ static void defragPubsubScanCallback(void *privdata, void *elemref) {
             serverAssert(replaced);
         }
         hashtableCleanupIterator(&iter);
+        /* The loop above looks clients up by the old pointer. */
+        allocatorDefragFree(channel, allocation_size);
     }
 
     /* Try to defrag the dictionary of clients that is stored as the value part. */
@@ -782,6 +852,8 @@ static int defragLaterItem(robj *ob, unsigned long *cursor, monotime endtime, in
             scanLaterSet(ob, cursor);
         } else if (ob->type == OBJ_ZSET && ob->encoding == OBJ_ENCODING_BTREE) {
             scanLaterZset(ob, cursor);
+        } else if (ob->type == OBJ_ZVSET && ob->encoding == OBJ_ENCODING_BTREE) {
+            scanLaterZvset(ob, cursor);
         } else if (ob->type == OBJ_HASH && ob->encoding == OBJ_ENCODING_HASHTABLE) {
             scanLaterHash(ob, cursor);
         } else if (ob->type == OBJ_STREAM && ob->encoding == OBJ_ENCODING_STREAM) {
@@ -925,6 +997,9 @@ static doneStatus defragStageDbKeys(monotime endtime, void *target, void *privda
     static defragKeysCtx ctx; // STATIC - this persists
     if (endtime == 0) {
         ctx.dbid = dbid;
+        /* Drop keys left over from a previous DbKeys stage that was aborted. */
+        if (defrag_later) listEmpty(defrag_later);
+        defrag_later_cursor = 0;
         // Don't return yet.  Call the helper with endtime==0 below.
     }
     serverAssert(ctx.dbid == dbid);
@@ -979,6 +1054,15 @@ static doneStatus defragModuleGlobals(monotime endtime, void *target, void *priv
     UNUSED(target);
     UNUSED(privdata);
     return moduleDefragGlobals(endtime) ? DEFRAG_NOT_DONE : DEFRAG_DONE;
+}
+
+
+/* The tracking table's structure is private to tracking.c, which provides
+ * the actual incremental defrag walker; this stage just drives it. */
+static doneStatus defragStageTrackingTable(monotime endtime, void *target, void *privdata) {
+    UNUSED(target);
+    UNUSED(privdata);
+    return defragTrackingTable(endtime) ? DEFRAG_DONE : DEFRAG_NOT_DONE;
 }
 
 
@@ -1213,12 +1297,12 @@ static void beginDefragCycle(void) {
     serverAssert(defrag.remaining_stages == NULL);
     defrag.remaining_stages = listCreate();
 
-    for (int dbid = 0; dbid < server.dbnum; dbid++) {
-        /* Skip the non-existent dbs but not empty dbs since hashtableDefragTables
-         * still defrags the internal allocations of the hashtables structs if they
-         * exist. */
-        if (server.db[dbid] == NULL) continue;
-
+    /* Visit every existing db, including empty ones, since hashtableDefragTables
+     * still defrags the internal allocations of the hashtables structs if they
+     * exist. */
+    serverDb *db;
+    forEachCreatedDb(db) {
+        int dbid = db->id;
         addDefragStage(defragStageDbKeys, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageExpiresKvstore, (void *)(uintptr_t)dbid, NULL);
         addDefragStage(defragStageKeysWithvolaItemsKvstore, (void *)(uintptr_t)dbid, NULL);
@@ -1231,6 +1315,7 @@ static void beginDefragCycle(void) {
 
     addDefragStage(defragLuaScripts, NULL, NULL);
     addDefragStage(defragModuleGlobals, NULL, NULL);
+    addDefragStage(defragStageTrackingTable, NULL, NULL);
 
     defrag.current_stage = NULL;
     defrag.start_cycle = getMonotonicUs();
