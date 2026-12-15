@@ -18,3 +18,28 @@ TEST(RdbTest, ZvsetObjectTypeRequiresRdb82) {
     ASSERT_EQ(rdbGetObjectType(o, 81), -1);
     decrRefCount(o);
 }
+
+TEST(RdbTest, ReplicaRdbVersionUsesReleaseCompatibility) {
+    client c = {};
+    ClientReplicationData repl_data = {};
+    c.repl_data = &repl_data;
+    repl_data.replica_capa = REPLICA_CAPA_EOF;
+
+    repl_data.replica_version = 0x090105;
+    ASSERT_EQ(replicaRdbVersion(&c), 80);
+    repl_data.replica_version = 0x090200;
+    ASSERT_EQ(replicaRdbVersion(&c), 81);
+    repl_data.replica_version = 0x090299;
+    ASSERT_EQ(replicaRdbVersion(&c), 81);
+    repl_data.replica_version = 0x090300;
+    ASSERT_EQ(replicaRdbVersion(&c), 82);
+    repl_data.replica_version = 0x0a0000;
+    ASSERT_EQ(replicaRdbVersion(&c), 82);
+    repl_data.replica_version = 0x080000;
+    ASSERT_EQ(replicaRdbVersion(&c), 11);
+    repl_data.replica_version = 0;
+    ASSERT_EQ(replicaRdbVersion(&c), 11);
+
+    repl_data.replica_capa = 0;
+    ASSERT_EQ(replicaRdbVersion(&c), RDB_VERSION);
+}

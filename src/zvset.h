@@ -27,7 +27,8 @@ struct serverObject;
  * Two encodings, both holding the same packed items:
  *
  * - compact: a sorted array of items (no hashtable, no tree). Member
- *   lookups scan the array, rank lookups binary search it. Used while the
+ *   lookups scan per-member hash tags linearly; score-ordered insertion
+ *   and range seeks binary search the sorted items. Used while the
  *   key has at most zset-max-listpack-entries members, each at most
  *   zset-max-listpack-value bytes, like ZSET's listpack encoding.
  * - btree: fbtree (owns the items, ordered) plus a hashtable of
@@ -251,7 +252,8 @@ int zvsetAdd(zvset *zs, const zvScore *score, sds member, int in_flags, int *out
  * or C_ERR on NaN result (no mutation). Honors NX/XX/GT/LT. */
 int zvsetIncrBy(zvset *zs, const zvScore *delta, sds member, int in_flags, int *out_flags, zvScore *newscore);
 int zvsetDel(zvset *zs, sds member);
-/* O(1) hashtable lookup. Returns packed item pointer or NULL. */
+/* Member lookup: linear tag scan in compact, hashtable lookup in btree.
+ * Returns the packed item pointer or NULL. */
 void *zvsetFind(zvset *zs, sds member);
 unsigned long zvsetLength(const zvset *zs);
 struct serverObject *zvsetDup(struct serverObject *o);
