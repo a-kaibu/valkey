@@ -110,6 +110,12 @@ void orderedIndexItemSetScore(OrderedIndexItem *item, double score);
  * orderedIndexInsert so callers can use either path uniformly). */
 OrderedIndexItem *orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *item);
 
+/* Insert pre-created items as a batch. The item-pointer array is sorted in
+ * index order in place before insertion, allowing the backend to use its
+ * ordered-insert fast paths. The caller retains ownership of the array itself,
+ * while the index takes ownership of all items. */
+void orderedIndexInsertItems(OrderedIndex *oi, OrderedIndexItem **items, size_t count);
+
 /* Delete all items with score in [min, max] (or exclusive if min_ex/max_ex).
  * For each removed item, on_delete is called (if non-NULL) with the item and
  * privdata before the item is freed. Returns count of items removed. */
