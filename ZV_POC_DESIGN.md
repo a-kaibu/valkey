@@ -1,52 +1,61 @@
-# ZV DESIGNメモ (full-command PoC)
+# ZVSET PoC design and validation notes
 
-ZV (Vector Sorted Set): native multi-score sorted set。
-1 memberが複数の `double` scoreを持ち、score vectorを左から辞書順比較する。
-TairZset相当以上の機能をValkey 9.2のZSETに近い統一APIで提供する。
+ZVSET (Vector Sorted Set) is an experimental native multi-score sorted set.
+Each member has a vector of `double` scores. Vectors are compared
+lexicographically from the first dimension to the last, with the member name as
+the final tie breaker.
+
+This document describes the current branch. Older measurement notes in the
+commit history were useful while developing the PoC, but are not evidence for
+the current commits.
 
 <!-- SPDX-License-Identifier: BSD-3-Clause -->
 
-## コマンド一覧 (35コマンド名)
+## Command surface
 
-基本: `ZVADD` (NX/XX/GT/LT/CH/INCR), `ZVREM`, `ZVSCORE`, `ZVMSCORE`,
-`ZVRANK`/`ZVREVRANK` (WITHSCORE), `ZVRANKBYSCORE`/`ZVREVRANKBYSCORE`
-(TairZset `EXZRANKBYSCORE` 相当), `ZVCARD`, `ZVINCRBY`。
+The branch implements 38 command names.
 
-範囲: `ZVRANGE` (rank/BYSCORE/BYLEX + REV/LIMIT/WITHSCORES),
-`ZVREVRANGE`, `ZVRANGEBYSCORE`, `ZVREVRANGEBYSCORE`,
-`ZVRANGEBYLEX`, `ZVREVRANGEBYLEX`, `ZVCOUNT`, `ZVLEXCOUNT`,
-`ZVRANGESTORE`, `ZVREMRANGEBYRANK`, `ZVREMRANGEBYSCORE`, `ZVREMRANGEBYLEX`。
-互換コマンドは共通coreへの薄いラッパー。
+Basic operations:
 
-POP: `ZVPOPMIN`, `ZVPOPMAX`, `ZVMPOP`, `BZVPOPMIN`, `BZVPOPMAX`, `BZVMPOP`。
+- `ZVADD` (`NX`, `XX`, `GT`, `LT`, `CH`, `INCR`), `ZVREM`, `ZVSCORE`,
+  `ZVMSCORE`, `ZVCARD`, `ZVINCRBY`
+- `ZVRANK` / `ZVREVRANK` with optional `WITHSCORE`
+- `ZVRANKBYSCORE` / `ZVREVRANKBYSCORE`
 
-集合演算: `ZVUNION`, `ZVUNIONSTORE`, `ZVINTER`, `ZVINTERSTORE`,
-`ZVDIFF`, `ZVDIFFSTORE`, `ZVINTERCARD` (SUM=成分加算, MIN/MAX=vector全体比較,
-NaN成分は0へ正規化)。
+Ranges:
 
-SCAN: `ZVSCAN` (汎用SCAN経路, MATCH/COUNT, member+vector返却)。
+- `ZVRANGE` with rank, `BYSCORE`, `BYLEX`, `REV`, `LIMIT`, and `WITHSCORES`
+- compatibility wrappers `ZVREVRANGE`, `ZVRANGEBYSCORE`,
+  `ZVREVRANGEBYSCORE`, `ZVRANGEBYLEX`, `ZVREVRANGEBYLEX`
+- `ZVCOUNT`, `ZVLEXCOUNT`, `ZVRANGESTORE`
+- `ZVREMRANGEBYRANK`, `ZVREMRANGEBYSCORE`, `ZVREMRANGEBYLEX`
 
-実験的: `ZVQUERY` (FILTER dim min maxのAND、先頭次元はtree range seek、LIMIT/WITHSCORES)。
+Pop operations:
 
-## 構成
+- `ZVPOPMIN`, `ZVPOPMAX`, `ZVMPOP`
+- `BZVPOPMIN`, `BZVPOPMAX`, `BZVMPOP`
 
-既存 ZSET / `OrderedIndex` は無変更。ZVは `fbtree` を直接利用する。
+Set operations:
 
-```text
-              ZSET
-                |
-         OrderedIndex
-                |
-                v
-             fbtree
-                ^
-                |
-              ZVSET
-```
+- `ZVUNION`, `ZVUNIONSTORE`, `ZVINTER`, `ZVINTERSTORE`, `ZVDIFF`,
+  `ZVDIFFSTORE`, `ZVINTERCARD`
+- `SUM` aggregates vector components. `MIN` and `MAX` compare whole vectors.
+  NaN components produced by infinite arithmetic are normalized to zero.
 
-## packed item layout
+Other operations:
 
-1要素=1 SDS:
+- `ZVRANDMEMBER`, `ZVSCAN`
+- experimental `ZVQUERY` (`FILTER dim min max` conjunction, optional `LIMIT`
+  and `WITHSCORES`)
+
+The compatibility range wrappers are thin wrappers over the shared range core.
+They make the API broad, but they are also part of the API-surface cost of this
+PoC.
+
+## Representation and ordering
+
+Existing scalar ZSET and `OrderedIndex` are not changed. ZVSET uses `fbtree`
+directly. Each element is one packed SDS item:
 
 ```text
 +------+----------+----------+-----+----------+--------+
@@ -55,319 +64,504 @@ SCAN: `ZVSCAN` (汎用SCAN経路, MATCH/COUNT, member+vector返却)。
    1B       8B         8B              8B      variable
 ```
 
-- 各scoreは `ordered_index.c` の `scoreToSortable()` と同一変換の
-  sortable big-endian u64 (`zvScoreToSortable()` in `src/zvset.c`)。
-  `OrderedIndex` がpacked-key表現を公開しないため、PoCではZV側に複製する。
-  共有化する場合は表現ではなく変換helperだけを公開する設計が必要。
-- 同一keyでは `dims` が全itemで同一のため先頭1Bは順序に影響しない。
+Each score is converted to the same sortable big-endian `uint64_t`
+representation used by `ordered_index.c`. Both implementations now use the
+shared `sortableScoreEncode()` / `sortableScoreDecode()` helpers in
+`src/sortable_score.h`. Reusing `OrderedIndex` itself is still not
+straightforward because it hides a single-score packed-key representation,
+while a ZVSET key has a dimension-dependent multi-score prefix.
 
-## ordering rule
+The tree compares packed keys bytewise. Since every item in one key has the
+same dimension count, the leading dimension byte does not affect ordering.
+Ordering is therefore:
 
-`score[0]` → 同値なら `score[1]` → … → 全同値なら member byte lexicographical。
-`fbtree` はSDSを `sdscmp` (byte lexicographical) で比較するため、
-packed itemの素朴な挿入だけでvector lexicographic orderingが成立する。
-comparator等のfbtree側変更はなし (`fbtree.c`, `ordered_index.*` 無変更)。
+1. `score[0]`
+2. `score[1]`, and so on
+3. binary lexicographic member order when all scores are equal
 
-## doubleの規則
+Score syntax in the command protocol is `1#2#3.5`. Parsing and validation are
+isolated in `zvScoreParse()`. `NaN` is rejected, negative zero is canonicalized
+to positive zero, and dimensions must be in the range 1..255. Scalar `-inf` and
+`+inf` range bounds expand to vectors whose dimensions are all that infinity,
+matching the useful TairZset-compatible behavior.
 
-- `NaN` 拒否 (`string2d()` が拒否)。
-- `-0.0` は `+0.0` にcanonicalize (parse時・pack時・sortable変換時の3箇所)。
-- `+inf` / `-inf` はZSET同様に扱う。
-- 範囲境界のスカラー `-inf` / `+inf` は多次元キーでも全次元がその値の
-  vectorに展開する (TairZsetの `EXZRANGEBYSCORE key -inf +inf` 互換)。
+## Compact and btree representations
 
-## score parser
+The `zvset` structure tracks two internal representations:
 
-protocol representationは `1#2#3.5` 形式 (`#` 区切り、TairZset互換)。
-`zvScoreParse()` / `zvScoreFree()` (`src/zvset.c`) に隔離し、
-storage representationと分離。将来的なprotocol変更はparser差し替えで対応。
+- compact: a sorted array of packed-item SDS pointers plus one 16-bit hash tag
+  per member. There is no hashtable or fbtree. Score-ordered insertion and
+  range seeks use binary search over packed items, but member lookup scans the
+  tag array linearly and dereferences only tag matches. `ZVRANK` therefore has
+  linear member-lookup/rank cost in this representation even though ordered
+  range access itself is array-indexed.
+- btree: fbtree plus a member hashtable, like the scalar ZSET architecture.
 
-- `ZVADD` は全pairをparse・validateしてからmutate (atomicity)。
-- dimensionは `1 <= d <= 255` (`uint8_t`)。
+A scalar-ZSET-style listpack is not a drop-in replacement for this compact
+form. The rest of the ZVSET implementation passes stable SDS item handles
+through the btree, hashtable, iterators, and set-operation builders. A
+listpack copies entry bytes and does not expose stable SDS handles; every
+access would either need a temporary SDS allocation/copy or a wider rewrite
+of the item abstraction to explicit pointer-plus-length values. That wider
+rewrite may still be the right upstream design, but it is not a simple reuse
+of the existing listpack encoding. The current compact array is therefore a
+compromise: it avoids btree and hashtable overhead for small keys while
+retaining the same packed-item ownership model as the btree encoding.
 
-## encoding (compact / btree)
+The thresholds intentionally reuse `zset-max-listpack-entries` and
+`zset-max-listpack-value` for the PoC. The value threshold is applied to the
+member length only; it does not include the 8-bytes-per-dimension score
+prefix, so high-dimensional compact entries can be much larger than a scalar
+ZSET user would expect from the same setting. Compact representation has a
+hard cap of 4096 entries and converts to btree on growth. There is no
+conversion back. Store commands and RDB load choose the initial representation
+from the result size.
 
-`zvset` 構造体が自分の表現を持つ (`zvsetIsCompact()`、robjのencodingは常に
-`OBJ_ENCODING_BTREE`)。`OBJECT ENCODING` は `compact` / `btree` を返す。
+An important design caveat is that the object encoding is always
+`OBJ_ENCODING_BTREE`; `OBJECT ENCODING` is special-cased to report `compact`
+or `btree` from the zvset internals. This avoids stale encoding metadata while
+the representation is owned by `zvset`, but it weakens the normal meaning of
+the object encoding field. A production design should either make conversion
+part of the object layer or use a real packed representation.
 
-- compact: packed itemのソート済み配列 + memberごとの16bitハッシュタグ
-  (1 allocationに `[sds × capacity][uint16 tag × capacity]`)。hashtable・
-  fbtreeなし。rank系はbinary search、member lookupはtag配列を線形走査し
-  tag一致時だけitemを参照。
-- 閾値はZSETのlistpackと同じ `zset-max-listpack-entries` (128) /
-  `zset-max-listpack-value` (64)。設定値に関わらずcompactは最大4096要素
-  (線形lookupと32bit countの上限)。超えた時点でbtreeへ変換 (item pointerは
-  そのまま移すのでcopyなし)。in placeでの逆変換はしない。
-- STORE系 (`ZVRANGESTORE`, `ZVUNIONSTORE` 等) とRDB loadは結果サイズで
-  最初からencodingを選ぶ。UNION/INTER/DIFFSTOREは結果itemを集めてから
-  基数ソート (第1成分) し、順番にtreeへ挿入する (ランダム挿入を避ける)。
-- encoding差は `src/zvset.c` の container API (`zvsetFind`, `zvsetRankOf`,
-  `zvsetGetAtRank`, `zvsetPop`, `zvsetDeleteRangeByRank`, `zvsetIterator`
-  など) に閉じており、t_zvset.c・rdb・aof・digest・scanはencodingを見ない
-  (SCANとdefragのみcompact用の分岐あり)。
-- テストは `tests/unit/type/zvset.tcl` 全体を両encodingで実行し、
-  compact/btreeの差分ファジングも行う。永続化とレプリケーション
-  (RDB/AOF/DUMP-RESTORE/full sync/コマンド伝播、壊れたpayloadの拒否) は
-  `tests/integration/zvset-durability.tcl`、壊れたRESTOREのファジングは
-  既存の `corrupt-dump-fuzzer` (zvsetキーを追加)。CIはASan/UBSan/Valgrind。
+## Persistence, replication, and integration points
 
-## ownership rule (btree)
+The branch wires ZVSET through the normal object lifecycle:
 
-ZSET(BTREE)と同じ設計。hashtable entryはpacked fbtree itemへの
-non-owning pointer (同一pointer)。
+- object free, dup, memory sizing, dismiss, lazyfree, defrag, digest
+- RDB save/load and AOF rewrite
+- `DUMP` / `RESTORE`, replication, full sync, command propagation
+- `COPY`, `SCAN`, `TYPE`, `OBJECT ENCODING`, keyspace notifications
+- blocking operations through a separate `BLOCKED_ZVSET` state
+- cluster type handling for blocking commands
+- memory prefetch for pipelined member lookups in btree encoding
 
-```text
-             +------------------+
-             |      fbtree      |  ← packed SDS itemを所有
-             +--------+---------+
-                      | same pointer
-             +--------v---------+
-             |    hashtable     |  ← destructorなし
-             +------------------+
+Keyspace notifications currently use the existing sorted-set notification
+class (`z`) because the API is a sorted-set-family API. Whether a separate
+ZVSET notification class is preferable is an upstream API decision; adding one
+would consume another notification bit and require documentation.
+
+`RDB_TYPE_ZVSET` is 24 and the PoC uses `RDB_VERSION` 82. This follows the
+existing pattern used when type 23 was added with RDB 81: an older server must
+not treat a file containing the new type as a same-version compatible file.
+`rdbGetObjectType()` also refuses to emit the type for an RDB 81-or-older
+replication target, and the cross-version replication test covers that failure
+mode when an older server binary is available. The type number, version, and
+release mapping are still experimental and need upstream allocation before any
+real release.
+
+The module API reports ZVSET as `VALKEYMODULE_KEYTYPE_ZVSET` and
+`ValkeyModule_ValueLength()` returns its cardinality. There are no
+ZVSET-specific low-level module APIs in this PoC; modules can use
+`ValkeyModule_Call()` for ZV commands.
+
+## Correctness validation performed on this branch
+
+The local environment is MSYS2 on Windows with the `select` multiplexer. It is
+useful for correctness validation, but it is not evidence for Linux `epoll`,
+production io-threads behavior, production latency, ASan, or valgrind. MSYS
+`usleep()` sleeps for about 15 ms even when asked for 1 us-10 ms, which makes
+several upstream timing-sensitive replication tests impossible to interpret on
+this platform.
+
+Validated on the current branch/build:
+
+- full MSYS2 build: passed
+- `RdbTest.ZvsetObjectTypeRequiresRdb82` and
+  `RdbTest.ReplicaRdbVersionUsesReleaseCompatibility`: 2/2 passed
+- full GoogleTest binary, run through `gtest_parallel`: 1020/1052 passed.
+  The 32 failures are confined to `SocketPrioritizationTest` and
+  `ClusterIOOffloadTest` cases that fail identically on the clean upstream
+  MSYS baseline because TCP connection types and QoS event loops are
+  unavailable in this environment. Directly running many suites in one process
+  can hit the existing duplicate-subcommand assertion because multiple
+  fixtures call `populateCommandTable()`; the upstream unit harness expects
+  per-test process isolation through `gtest_parallel`, so that direct-run
+  artifact is not ZVSET evidence.
+- `unit/type/zvset`, `integration/zvset-durability`, and
+  `integration/valkey-check-rdb` in one post-RDB-change run: 198 passed,
+  0 failed
+- `unit/moduleapi/zset`: 17 passed, 0 failed
+- `unit/io-threads`: 5 passed, 0 failed after fixing the test harness'
+  paused-process detection on Cygwin/MSYS
+- `unit/reply-blocking` in isolation: 136 passed, 0 failed; failures seen in
+  highly parallel MSYS runs did not reproduce in the isolated run
+- actual cross-version replication with a Valkey 9.1.5 binary: 11 passed,
+  0 failed, including the check that a pre-ZVSET replica cannot sync a ZVSET
+  but does not prevent a current replica from syncing
+- cross-version replication against another current binary: 9 passed,
+  0 failed, including successful ZVSET full sync
+
+Earlier validation on substantially the same ZV implementation:
+
+- `unit/type/zset`: 389 passed, 0 failed under the UBSan-trap build
+- the ZV/durability tests under the UBSan-trap build: passed
+- ASan is unsupported by this MSYS target, so no ASan claim is made here
+
+### Integration-suite coverage
+
+All 45 files under `tests/integration/` have now been executed at least once
+in serial MSYS runs against this branch. 38 files completed without errors:
+`aof`, `aof-integrity`, `block-repl`, `convert-ziplist-hash-on-load`,
+`convert-ziplist-zset-on-load`, `convert-zipmap-hash-on-load`, `corrupt-dump`,
+`corrupt-dump-fuzzer`, `cross-version-replication`, `dismiss-mem`, `failover`,
+`full-sync-time`, `logging`, `psync2`, `psync2-master-restart`,
+`psync2-pingoff`, `rdb`, `rdb-compression`, `rdb-slot-import`,
+`repl-fullsync-compression`, `replica-redirect`, `replication-2`,
+`replication-3`, `replication-4`, `replication-aof-sync`, `replication-buffer`,
+`replication-busy-psync`, `replication-durability-cap`,
+`replication-flow-control`, `replication-multi-cmd`, `replication-psync`,
+`scan-family-consistency`, `shutdown`, `skip-rdb-checksum`, `throttle-repl`,
+`valkey-benchmark`, `valkey-check-rdb`, and `zvset-durability`.
+
+Seven files did not complete cleanly. None of these failures involves a ZVSET
+payload, but they still need Linux/baseline evidence before the branch can be
+called fully validated:
+
+| file | branch result | current classification |
+|---|---|---|
+| `aof-multi-part` | 41 passed, 5 failed | same 5 symlink/ELOOP/EACCES failures on clean upstream MSYS baseline |
+| `aof-race` | startup assertion before tests | same startup assertion on clean upstream MSYS baseline |
+| `dual-channel-replication` | 43 passed, 10 failed | exactly the same 43/10 pass/fail counts and same 10 test names on clean upstream MSYS with only the paused-process test-harness fix applied |
+| `psync2-reg` | 26 passed, 1 failed | same MSYS `kill`/already-exited-process failure on clean upstream baseline |
+| `repl-compression` | 18 passed, 4 failed | the same 4 renegotiation/dual-channel failures reproduce on clean upstream MSYS; several are inflated by the 15 ms `usleep()` granularity |
+| `replication` | 152 passed, 5 failed, runner terminated during later tests | FUNCTION-full-sync failures are explained by `rdb-key-save-delay` taking about 15 ms per key on MSYS; the extracted cached-primary test fails identically on clean upstream MSYS (`master_link_status: down`), and the one EINTR failure remains a platform-specific connection artifact rather than ZVSET evidence |
+| `valkey-cli` | 49 passed, then harness hang in the selected-DB reconnect test | clean upstream MSYS shows the same harness failure/hang |
+
+The file-by-file serial run also passed all ZVSET-adjacent persistence files
+(`rdb`, compression variants, `valkey-check-rdb`, and `zvset-durability`) and
+all `replication-psync` tests (90 passed, 0 failed). The remaining failures are
+therefore not evidence of a ZVSET correctness regression, but they are also not
+a substitute for a clean Linux integration run.
+
+## Performance evidence and uncertainty
+
+Benchmarks in this environment are loopback MSYS/select measurements. They are
+sensitive to noise and must not be presented as production numbers.
+
+### Incremental `ZVMSCORE`, reply, and prefetch experiments
+
+The strongest local evidence uses paired servers, deterministic data, alternating
+measurement order, and server-side `INFO commandstats` times. Ratios below are
+A/B **time ratios**, so a value above 1 means A was slower (B was faster).
+An A/A control using the same current binary on both sides had median ratios of
+0.996x-1.005x, while individual pairs still varied by roughly 10%-25%. Small
+single-digit differences should therefore not be overinterpreted.
+
+With prefetch disabled on both sides, the original PoC binary (A) was compared
+with the current head (B), using N=300000, dimensions=16, random pipelined
+lookups, and 20 paired repetitions:
+
+| case | original us | current us | original/current time ratio |
+|---|---:|---:|---:|
+| `ZVMSCORE` 10 members | 17.165 | 14.735 | 1.105x |
+| `ZVMSCORE` 64 members | 110.200 | 96.487 | 1.103x |
+| `ZVRANGE` 100 WITHSCORES | 128.405 | 132.555 | 0.969x |
+| `ZVRANGEBYSCORE` 100 WITHSCORES | 136.780 | 132.975 | 1.041x |
+| pipelined `ZVSCORE` | 1.872 | 2.043 | 0.949x |
+
+A same-current-binary comparison with prefetch disabled (A) versus enabled (B)
+was essentially neutral and, if anything, slightly favored disabling prefetch
+in this single-client loopback pipeline:
+
+| case | prefetch off us | prefetch on us | off/on time ratio |
+|---|---:|---:|---:|
+| `ZVMSCORE` 10 members | 14.305 | 14.500 | 0.996x |
+| `ZVMSCORE` 64 members | 91.050 | 90.750 | 0.994x |
+| pipelined `ZVSCORE` | 1.655 | 1.740 | 0.982x |
+
+The defensible conclusion is therefore narrow: the `ZVMSCORE` improvement is
+primarily attributable to batch hashtable lookup, not nested prefetch. Nested
+prefetch is activated in this build, but no latency benefit is proven by this
+microbenchmark. Range measurements changed direction across label reversals,
+so the reply-helper refactor should be treated as performance-neutral within
+MSYS noise, not as either a proven win or a proven regression.
+
+### Set-operation causality and a scalar-ZSET falsification experiment
+
+ZVSET store operations currently accumulate in a hashtable, sort the result,
+and insert it in ascending order. The radix sort is real but not the main
+architectural story. In a forced-qsort experiment at N=100000, dimensions=1,
+the radix build was faster for several large operations but often only
+modestly:
+
+| case | radix us | forced qsort us | radix/qsort time ratio |
+|---|---:|---:|---:|
+| `ZVINTERSTORE` | 106167 | 115086 | 0.881x |
+| `ZVUNIONSTORE AGGREGATE MIN` | 77702 | 81424 | 0.899x |
+| `ZVUNIONSTORE AGGREGATE SUM` | 78833 | 96717 | 0.793x |
+| `ZVDIFFSTORE` | 8408 | 8387 | 0.961x |
+| `ZVINTERCARD` | 38467 | 34298 | 1.011x |
+
+The radix implementation keeps two 16-byte sort entries per result member in
+addition to the item-pointer array, so this modest CPU win costs roughly 32
+bytes per result member of extra transient memory (about 40 bytes including
+the pointer array). That is a questionable tradeoff and needs either a
+memory-lighter sort design or stronger Linux evidence.
+
+More importantly, a throwaway upstream-scalar-ZSET experiment showed that much
+of the apparent ZV set-operation advantage is **not inherent to ZVSET**. The
+experimental scalar patch did three things only inside `t_zset.c`:
+
+1. iterated btree inputs through their hashtable rather than walking the
+   ordered index when order was not needed;
+2. used a packed btree input item directly as the hashtable lookup key instead
+   of copying every member to a temporary SDS;
+3. sorted detached union result items before inserting them into the result
+   ordered index.
+
+On the same paired half-overlapping scalar workload (N=30000), full result
+replies and weighted aggregate results matched upstream. Timings were:
+
+| scalar ZSET case | upstream us | experiment us | upstream/experiment time ratio |
+|---|---:|---:|---:|
+| `ZUNIONSTORE` | 35023 | 21307 | 1.778x |
+| `ZINTERSTORE` | 15002 | 11596 | 1.297x |
+| `ZINTERCARD` | 13240 | 1402 | 9.272x |
+| `ZDIFFSTORE` | 14366 | 15099 | 0.953x |
+| `ZRANGESTORE` | 187 | 205 | 0.947x |
+
+This is a critical falsification result: most of the large set-operation win
+previously attributed to ZVSET can be reproduced by removing avoidable scalar
+ZSET copying and unordered tree insertion. It substantially weakens the
+performance argument for adding a new native type, while also suggesting a
+useful upstream follow-up.
+
+The first experiment was not upstream-ready. Static review found a real bug in
+its non-btree-input fallback path: `zuiFind()` could pass a NULL `val->ele` to
+`zsetMarkLookupKey()` instead of first materializing the value with
+`zuiSdsFromValue()`. A follow-up deterministic-friendly variant was therefore
+tested. That variant:
+
+- kept the existing reverse `OrderedIndex` input iteration instead of scanning
+  input hashtables;
+- still carried the packed input item and used it directly for btree hashtable
+  lookups;
+- avoided temporary SDS copies when creating accumulated result items;
+- sorted detached union results before ordered-index insertion;
+- fixed the NULL lookup-key fallback bug.
+
+This variant passed the complete `unit/type/zset` suite on MSYS (389 passed,
+0 failed). On the same paired workload with 10 repetitions, it retained most of
+the improvement:
+
+| scalar ZSET case | upstream us | ordered-input experiment us | upstream/experiment time ratio |
+|---|---:|---:|---:|
+| `ZUNIONSTORE` | 34204 | 21320 | 1.606x |
+| `ZINTERSTORE` | 14634 | 11450 | 1.313x |
+| `ZINTERCARD` | 13017 | 1812 | 7.000x |
+| `ZDIFFSTORE` | 13850 | 11811 | 1.177x |
+| `ZRANGESTORE` | 193 | 192 | 0.995x |
+
+Thus the unordered hashtable input scan is not required for most of the win.
+The largest `ZINTERCARD` gain comes primarily from avoiding temporary SDS
+lookup keys; union/interstore gains come from copy avoidance plus sorted bulk
+insertion. `ZRANGESTORE` is included as an untouched control and is neutral.
+
+One initially suspected determinism problem does **not** by itself invalidate
+even the unordered-scan version: because each member occurs at most once in
+each input, the outer input-key order rather than the iteration order within
+one input determines the order of `AGGREGATE SUM` contributions. Nevertheless,
+the ordered-input variant is the safer and more conservative design. It remains
+an experiment outside this branch: before upstream review it needs Linux
+benchmarks, memory measurements, integration/replication validation, and a
+careful review of its dependency on the packed `OrderedIndexItem` representation
+remaining compatible with the zset hashtable callbacks.
+
+### Scalar ZSET regression check
+
+A broad scalar-ZSET A/B run against the upstream baseline produced a geometric
+mean of about 0.990x for time (slightly slower but within the noise of this
+setup), with essentially unchanged memory in the paired datasets. This does not
+prove the absence of regressions on Linux; it only found no large scalar-ZSET
+regression in the local environment.
+
+### ZV dimension 1 versus scalar ZSET
+
+A same-branch comparison gave a geometric mean around 1.481x for ZVSET, but
+the distribution matters more than the mean:
+
+- large wins are concentrated in set operations and some range/random-read
+  workloads
+- several btree point/update operations were slower in the same run
+  (`add-update` about 0.73x, `incrby` about 0.78x, `count` about 0.70x)
+
+Given the scalar falsification experiment above, the geometric mean must not
+be interpreted as an inherent ZVSET advantage. Point operations still pay for
+wider packed keys and additional logic, while bulk-operation advantages are
+partly reproducible in scalar ZSET with better use of existing structures.
+Linux/epoll profiling is still needed before treating any of these performance
+results as production evidence.
+
+## Memory measurements
+
+`MEMORY USAGE key SAMPLES 0`, same generated members and scores.
+
+### ZVSET versus scalar ZSET
+
+| dataset | ZSET bytes | ZVSET bytes | ratio |
+|---|---:|---:|---:|
+| small, d1, 64 members | 1127 | 1956 | 1.736x |
+| small, d4, 64 members | 1127 | 3620 | 3.212x |
+| small, d16, 64 members | 1127 | 9765 | 8.665x |
+| large, d1, 3000 members | 132184 | 135220 | 1.023x |
+| large, d4, 3000 members | 132184 | 213220 | 1.613x |
+| large, d16, 3000 members | 132184 | 501221 | 3.792x |
+
+The dimension scaling is close to the expected 8 bytes per additional score
+component per member. With the benchmark's 8-byte member names, the packed
+payload is 17 bytes per member at dimension 1, 41 at dimension 4, and 137 at
+dimension 16. Most of the dimension scaling is therefore the cost of the
+additional doubles, not index overhead. At dimension 1 the large btree ZVSET
+uses only about one byte per member more than the scalar btree ZSET in this
+dataset, which is consistent with the added dimension byte. The small-key
+regression is structural: compact ZVSET still stores one SDS allocation per
+item plus pointer/tag arrays, while scalar listpack ZSET stores entries
+inline. In the measured 64-member datasets, after subtracting the expected
+score-payload growth, the remaining representation overhead is roughly 0.8-1.0
+KiB per key across dimensions; total memory still grows rapidly with the
+dimension count because the score payload itself grows.
+
+Set-operation construction has a separate transient cost. The radix-sort
+builder keeps two 16-byte sort entries per result member in addition to the
+item-pointer array and the accumulating hashtable/items, so a large STORE
+operation can use roughly 40 bytes per result member of temporary memory
+while ordering the result. That cost is not visible in the steady-state
+`MEMORY USAGE` numbers above.
+
+### Compact versus forced btree ZVSET
+
+Steady-state memory scaling for identical generated datasets:
+
+| members | dims | compact bytes | btree bytes | compact/btree |
+|---:|---:|---:|---:|---:|
+| 64 | 1 | 1951 | 5511 | 0.354x |
+| 256 | 1 | 7519 | 14407 | 0.522x |
+| 1024 | 1 | 29791 | 51143 | 0.583x |
+| 4096 | 1 | 118879 | 199431 | 0.596x |
+| 64 | 4 | 3615 | 7175 | 0.504x |
+| 256 | 4 | 14175 | 21063 | 0.673x |
+| 1024 | 4 | 56415 | 77767 | 0.725x |
+| 4096 | 4 | 225375 | 305927 | 0.737x |
+| 64 | 16 | 9759 | 13319 | 0.733x |
+| 256 | 16 | 38751 | 45639 | 0.849x |
+| 1024 | 16 | 154719 | 176071 | 0.879x |
+| 4096 | 16 | 618591 | 699143 | 0.885x |
+
+The CPU cost of the linear compact tag scan is equally important. Server-side
+times for dimension 1 were:
+
+| members | case | compact us | btree us | compact/btree time |
+|---:|---|---:|---:|---:|
+| 64 | `ZVSCORE` existing middle member | 0.260 | 0.252 | 1.03x |
+| 64 | `ZVRANK` middle member | 0.160 | 0.182 | 0.88x |
+| 256 | `ZVSCORE` existing middle member | 0.290 | 0.250 | 1.16x |
+| 256 | `ZVRANK` middle member | 0.250 | 0.190 | 1.32x |
+| 1024 | `ZVSCORE` existing middle member | 0.392 | 0.254 | 1.54x |
+| 1024 | `ZVSCORE` missing member | 0.368 | 0.148 | 2.49x |
+| 1024 | `ZVRANK` middle member | 0.538 | 0.200 | 2.69x |
+| 1024 | no-op `ZVADD` update | 0.730 | 0.580 | 1.26x |
+| 4096 | `ZVSCORE` existing middle member | 0.864 | 0.256 | 3.38x |
+| 4096 | `ZVSCORE` missing member | 1.046 | 0.150 | 6.97x |
+| 4096 | `ZVRANK` middle member | 1.894 | 0.208 | 9.11x |
+| 4096 | no-op `ZVADD` update | 1.220 | 0.596 | 2.05x |
+
+Dimension-16 results show the same scaling for misses, rank, and updates;
+reply formatting dominates successful score lookups there. At 4096 members,
+dimension-16 compact was still about 7.36x slower for a missing-member score
+lookup, 9.44x slower for rank, and 1.63x slower for a no-op update.
+
+Thus compact is a real CPU/memory tradeoff, not a free win. Linear lookup is
+consistent with the general compact-encoding tradeoff (scalar listpack lookup
+is also linear), and the 4096-entry hard cap bounds the worst case, but that
+cap is currently arbitrary rather than evidence-based. The default 128-entry
+threshold inherited from scalar ZSET keeps the common case in a reasonable
+range. Even then, compact is not listpack-like memory efficiency: at 64
+members it uses about 1.7x scalar listpack ZSET memory at dimension 1 and much
+more at higher dimensions. Whether this second representation belongs in an
+upstream implementation remains an open design question; a real packed
+encoding or no compact encoding at all may be preferable.
+
+## Overall assessment
+
+This branch is now a substantially validated fork PoC, but it is not an
+upstream-merge-ready proposal. The local evidence supports the correctness of
+the implementation within the MSYS environment, including persistence,
+replication negotiation, module type visibility, compact/btree consistency,
+and broad integration coverage. It does not establish production performance
+or portability because Linux/epoll, ASan, valgrind/instruction-level evidence,
+and a clean full Linux integration run are still missing.
+
+The performance case for the new type is weaker than the earliest aggregate
+numbers suggested. `ZVMSCORE` batch lookup is a real but modest improvement;
+large ZV set-operation wins are partly reproducible in scalar ZSET by removing
+avoidable copying and inserting results in sorted order. The most promising
+upstream follow-up may therefore be the independent scalar-ZSET set-operation
+optimization, not immediate adoption of ZVSET itself.
+
+The memory case is also unfavorable in important regimes. Large dimension-1
+btree ZVSETs are close to scalar btree ZSETs, but small keys are much larger
+than scalar listpack ZSETs and memory grows rapidly with dimension count. The
+compact representation saves memory relative to the ZV btree representation,
+yet it is still not listpack-like and carries linear member-lookup cost. A
+production design would need a clearer encoding story, a smaller API surface,
+formal RDB allocation, and a stronger justification for multidimensional
+lexicographic ordering as a native type.
+
+## Main upstream-design concerns
+
+1. API surface: 38 command names is large for a new experimental type.
+   Redundant range compatibility wrappers are a candidate for removal unless
+   compatibility is an explicit requirement.
+2. Implementation size: `t_zvset.c`, `zvset.c`, command JSON, tests, and
+   benchmark utilities make the branch large even after unrelated workflow
+   changes were removed.
+3. Encoding design: compact representation is neither a true listpack nor a
+   separate object encoding. This is probably the weakest structural part of
+   the current design.
+4. `OrderedIndex` abstraction mismatch: scalar score conversion is now
+   shared, but the architectural shape is still duplicated because multi-score
+   packed keys do not fit the current single-score abstraction.
+5. RDB allocation: type 24 / RDB 82 are locally consistent but require formal
+   upstream allocation.
+6. Documentation: concise command reference pages now exist for all 38
+   command names, plus a vector sorted-set topic page. They are suitable for
+   review but still need upstream editorial review if the API changes.
+7. `ZVQUERY` is not a multidimensional secondary index. Lexicographic order
+   can bound only dimension zero; filters on later dimensions are residual
+   predicates evaluated while scanning that bounded prefix. Selective filters
+   on non-leading dimensions can therefore scan most or all of the key.
+8. Platform evidence: Linux/epoll, production io-threads, ASan, valgrind or
+   instruction-level measurements are still missing.
+
+## Reproduction notes
+
+Benchmark helpers live under `utils/zv_*` and `utils/zset_*`. The PoC-specific
+GitHub Actions workflow was removed from the branch because fork Actions were
+not usable and upstream should not carry a one-off experimental workflow.
+Benchmarks should be run manually or moved to a suitable shared benchmark
+framework before upstream review.
+
+Useful local validation commands:
+
+```sh
+make -j12
+./runtest --single unit/type/zvset --single integration/zvset-durability
+./runtest --single unit/type/zset
+./runtest --single unit/io-threads
+./runtest-moduleapi --single unit/moduleapi/zset
 ```
 
-- member lookupはplain SDS + `zsetMarkLookupKey()` marking reuse。
-  extractorはmark有無でplain SDSかpacked itemかを判別
-  (`zvsetExtractElement()` in `src/zvset.c`)。
-- free順: `hashtableRelease()` → `fbtreeFree()` (item実体解放) → `zfree(zs)`。
-- update順: new SDS作成 → oldを `fbtreeDelete` → newを `fbtreeInsert` →
-  hashtable bucket内pointer置換。
-- delete順: `hashtablePop` → `fbtreeDelete` (逆にするとuse-after-free)。
+On MSYS, `runtest-moduleapi` tries to build every test module with raw `ld`
+and can fail before running the selected file. The focused module validation
+above instead built only the zset module and invoked the harness directly:
 
-## dimension invariant
+```sh
+make -C tests/modules zset.so LD=gcc
+tclsh tests/test_helper.tcl --moduleapi --single unit/moduleapi/zset
+```
 
-key単位で固定。最初の `ZVADD` で確定し、以降の不一致は
-`vector dimension mismatch for existing key` エラー。
-単一 `ZVADD` 内の混在も `all vector scores must have the same dimension`
-エラーでatomicに拒否 (部分的適用なし)。
-
-## fbtree API mapping
-
-| ZV操作     | fbtree API                                              |
-|------------|---------------------------------------------------------|
-| ADD insert | `fbtreeInsert()` → `hashtableAdd()`                     |
-| ADD update | `fbtreeDelete(old)` → `fbtreeInsert(new)` → slot更新    |
-| REM        | `hashtablePop()` → `fbtreeDelete()`                     |
-| SCORE      | hashtable lookupのみ (treeを触らない)                   |
-| CARD       | `hashtableSize()` (debug assertでtree長と一致確認)      |
-| RANK       | hashtable lookup → `fbtreeGetIndexOfItem()`             |
-| RANGE rank | `fbtreeSeekToRank()` + `fbtreeNext()`/`fbtreePrev()`    |
-| BYSCORE境界 | `fbtreeSeekToValue()` ×2 → `[lo,hi)` rank              |
-| COUNT      | `fbtreeCountRangeByValue(lo,hi,0,1)` (両 bounded) / rank差 |
-| BYLEX      | uniform判定 (`fbtreePeekMin/Max` prefix比較) 後 Value系 |
-| 範囲削除   | `fbtreeDeleteRangeByRank/Value` + ht-sync callback      |
-| POP        | `fbtreePopMin/Max` (所有権移転) → ht削除 → free         |
-| RANDMEMBER | `fbtreeGetAtRank()` (sparse Fisher-Yates)               |
-| SCAN       | hashtable走査 (`scanGenericCommand` 拡張)                |
-| RANGESTORE | `zvIterateRange()` 収集 → 新規build → 置換              |
-| QUERY      | 先頭次元のtree range seek + `zvItemScoreAt()` filter     |
-| COPY       | 降順 `fbtreePrev()` walk + `fbtreeInsert`               |
-| RDB save   | ordered iterator walk → member + binary doubles       |
-| AOF rewrite| `ZVADD` 再発行 (`rewriteZvsetObject()`)                 |
-| defrag     | `fbtreeDefragScan()` + hashtable pointer更新callback    |
-| blocking   | 専用の `BLOCKED_ZVSET`。ZSETと共用するとZVADDでBZPOPMIN |
-|            | 待ちが起床してWRONGTYPEになるため分離 (ZSET作成でも      |
-|            | BZVPOP*は起床しない)。                                  |
-| 範囲解決   | rank/score/lex を `zvResolveRange()` で rank窓 [lo,hi)  |
-|            | に変換し、RANGE*/RANGESTORE/COUNT/REMRANGEBY* が共用。  |
-
-計算量目標: `ZVADD O(d·logN)` (worst; tree探索中の各キー比較がvector長に
-依存するため。fbtreeはprefix特徴量を活用するので常に最悪になるわけではない),
-`ZVREM O(logN)`, `ZVSCORE O(1+d)`,
-`ZVRANK O(logN)`, `ZVRANGE O(logN+M)`, `ZVCARD O(1)`。
-`d` 依存の定量化には先頭次元が同一のworkload B (`shared`) 測定が重要。
-
-## 変更ファイル
-
-- 新規: `src/zvset.h`, `src/zvset.c`, `src/t_zvset.c`,
-  `src/commands/zv*.json` (40種: ZV 33名 + 互換分),
-  `tests/unit/type/zvset.tcl` (55+ tests, randomized fuzz),
-  `utils/zv_bench_lib.tcl`, `utils/zv_{benchmark,range,pop,setops,query}_benchmark.tcl`,
-  `.github/workflows/zv-poc.yml`
-- 既存(最小限の配線のみ): `src/server.h` (`OBJ_ZVSET=8`, `OBJ_TYPE_MAX=9`,
-  prototypes), `src/object.c`, `src/db.c` (type名/COPY/SCAN汎用経路),
-  `src/rdb.h`/`src/rdb.c` (`RDB_TYPE_ZVSET=24`), `src/aof.c`,
-  `src/lazyfree.c`, `src/defrag.c`, `src/debug.c`,
-  `src/valkey-check-rdb.c`, `src/blocked.c`/`src/cluster.c` (`BLOCKED_ZVSET` の追加),
-  `src/Makefile`, `cmake/Modules/SourceFiles.cmake`,
-  `src/commands.def` (生成),
-  push時非テストGHA6件に `branches-ignore: poc/zv-multiscore`。
-- 無変更: `src/fbtree.c`, `src/ordered_index.c`, `src/ordered_index.h`,
-  ZSETのsemantics/storage。
-- `clang-format-18` 適用済み。
-
-## benchmark結果
-
-基本 (`utils/zv_benchmark.tcl`, N=100k, loopback, dev機・参考値。
-batch中央値。`spread`=先頭決着, `shared`=最終次元まで比較):
-
-spread:
-
-| test               | d1     | d2    | d4    | d8    | d16   | ZSET  |
-|--------------------|--------|-------|-------|-------|-------|-------|
-| ZVADD insert o/s   | 893k   | 849k  | 713k  | 669k  | 568k  | 847k  |
-| ZVADD update o/s   | 811k   | 742k  | 690k  | 633k  | 509k  | 824k  |
-| ZVRANK o/s         | 840k   | —     | —     | —     | 781k  | 935k  |
-| ZVSCORE o/s        | 645k   | —     | —     | —     | 465k  | 862k  |
-| ZVRANGE 0-99 o/s   | 14320  | —     | —     | —     | 14045 | 14148 |
-| RANGE+scores o/s   | 7049   | —     | —     | —     | 3880  | 6769  |
-| MEMORY (100k)      | 4.75MB | 5.55MB| 7.15MB| 10.35MB|18.35MB| 4.75MB|
-
-shared (workload B): insert 783k→603k, update 817k→538k (d1→d16)。
-最悪寄り分布でも同程度の劣化率であり、崩れない。
-
-範囲 (`utils/zv_range_benchmark.tcl`, N=100k, d4/d16):
-
-- `RANGE-M1` 470k o/s → `M10000` 126 o/s: `O(logN+M)` のうち
-  M≥100では結果出力が支配的。WITHSCORESは約1/2〜1/3。
-- `BYSCORE-narrow` (M≈200): spread 240k o/s。`COUNT` はMに依らず
-  480k〜1.3M o/s (narrowはValue-count, wideはrank差分)。
-- `ZVREMRANGEBYSCORE-all` (100k件): 単発で完結、bulk削除はtree走査
-  1回＋callbackでht同期。
-- narrow測定の注意: lex順では先行次元の`-inf`/`+inf`やeps-boxが
-  後続次元の絞り込みを無効化する。真のnarrowはcenter固定＋
-  最終次元のみ+1.0のsliceで取る (MをZVCOUNTで記録)。
-
-POP (`utils/zv_pop_benchmark.tcl`, N=100k):
-`ZVPOPMIN-C1` 15k pops/s → `C1000` 300k pops/s (COUNT amortization)。
-`ZVMPOP-C100` 172k o/s。`BZVPOPMIN` wake-to-pop ≈ 376µs (loopback参考)。
-
-集合演算 (`utils/zv_setops_benchmark.tcl`, N=100k/key, d4):
-K=4/ov=50で `UNIONSTORE` 210ms/25万件、mem-delta約19MB。
-`ZVINTERCARD` full 42.8ms → `LIMIT 10` で0.1ms (early exitの効果)。
-重複率0→100%でINTERはdriver走査量が支配的。
-
-多次元検索 (`utils/zv_query_benchmark.tcl`, N=100k, full-scan):
-selectivity 100%→0.01%で18ms→1ms。時間の大半はN件走査ではなく
-返却行数 (出力支配)。filter追加でMが幾何級数的に減少し時間も追随。
-dim-first/lastで大差なし (d16: 1.8ms vs 4.1ms、要再測定)。
-
-読み方:
-
-- d1のZVはZSETと同等。tree自体にdimension依存処理なし。
-- d1→d16でinsert約0.64倍 (spread/sharedとも)。劣化は主に
-  encoding/decoding・packed key size・byte比較・memory bandwidth。
-- MEMORYは `1+8d` B/memberのリニア増加 + fbtree overhead。
-- p50/p99はloopback RTT参考値。TSVに加え `--json` でJSONL
-  (commit/dims/dist/op/ops/p50/p99/memory) を出す。
-- ボトルネック候補: 大M出力のRESP生成、集合演算の一時decode
-  (member単位のmalloc)、`ZVQUERY` のN件走査 (secondary indexなし)。
-
-再現: 各 `utils/zv_*_benchmark.tcl --port <port> --n ...`、
-またはGHA `zv-poc.yml` (pushでbasic full、dispatch `bench=all` で全種)。
-
-## CI整理
-
-- pushで動く非テスト系は `poc/zv-multiscore` で無効化
-  (`branches-ignore`): clang-format, codecov, codeql,
-  reply-schemas-linter, reuse, spell-check。
-- テスト系は継続: `ci.yml`, `external.yml`。
-- 新規 `.github/workflows/zv-poc.yml` (追加pushでキャンセルされない
-  `cancel-in-progress: false`):
-  - `zv-test`: build + `unit/type/zvset` + `unit/type/zset` 回帰。
-  - `zv-asan`: ASanビルド + `unit/type/zvset`。
-  - `zv-bench` (timeout 360分): `utils/zv_benchmark.tcl` をフル条件
-    (N=1000000, dims 1/2/4/8/16, spread+shared) で実行。
-    push・workflow_dispatchのどちらでもフル計測し、
-    TSV/JSONL/txtをartifact化しsummaryに投稿。
-    dispatch `bench=all` で range/pop/setops/query も実行 (N cap 100K)。
-  - `zv-ab`: base (pushでは直前のhead、dispatchでは `ab_base`) と
-    HEAD を同一ランナーでビルドし、`utils/zv_cpu_benchmark.tcl`
-    (N=30000, d16) を交互に3ラウンド実行。`INFO commandstats` の
-    サーバー実行時間の中央値を比較表としてsummaryに投稿。
-
-## 残課題 (upstream提案時)
-
-実装済みのため当初のPoC未対応項目はほぼ解消。残るもの:
-
-- per-dimension ASC/DESC、多次元filterのsecondary index
-  (`ZVQUERY` は先頭次元の範囲を既存treeで絞り込む)。
-- `RDB_TYPE_ZVSET=24` の正式type ID・RDB version対応の決定
-  (現状RDB_VERSION 81のまま追加しており、素の9.2はこのRDBを読めない)。
-- 最大次元数: TairZsetは256、本実装は先頭1Bに格納するため255。
-- module API、cluster固有integrationの深掘り。
-- `unstable` への追随。
-- 本格性能評価は専用server/client・固定flags・5回中央値・
-  p50/p95/p99/p99.9・Open Modelで別途 (現状はTcl簡易bench)。
-
-## 最終報告 (§18対応)
-
-1. 実装コマンド: 上記35コマンド名 (ラッパー含む)。
-2. アーキテクチャ変更: ZVSET型追加＋既存経路への最小配線のみ。
-   `fbtree.c`/`OrderedIndex`/ZSET無変更。
-3. テスト: `unit/type/zvset` 55 passed (randomized fuzz含む)、
-   `unit/type/zset` 364 passed、ASanで全ZVテスト＋大規模stressクリーン。
-4. benchmark: 上記。d1でZSET同等、d16で約0.6倍。
-   `ZVUNION/INTER` は入力規模にほぼリニア、`ZVINTERCARD LIMIT` は
-   early exitで2桁高速、`ZVQUERY` は出力支配。
-5. ボトルネック: 大M出力のRESP生成、集合演算の一時decode、
-   full-scanのN件走査。
-6. 残課題: 前節の通り。データ構造の作り込みより、正しさの保証と
-   ZSET/TairZset比較の実測継続を推奨。
-
-## 2026-10-11 local tuning measurements
-
-Baseline: `97a4e070e`; candidate: working tree. Ryzen 5 7545U, Linux x86-64,
-`-O3 -flto=auto`, jemalloc, persistence disabled, separate loopback servers.
-`utils/zv_cpu_benchmark.tcl --n 30000 --dims 16 --repeats 7` reports medians
-of `INFO commandstats` execution timers separately from client wall time.
-
-| Case | Baseline server µs | Candidate server µs | Server speedup | Client wall speedup |
-|---|---:|---:|---:|---:|
-| QUERY FILTER 0 50 50.01 | 107.88 | 0.56 | 192.6× | 27.2× |
-| QUERY LIMIT 10 | 42.41 | 0.81 | 52.4× | 4.3× |
-| QUERY offset 20000 | 43.71 | 0.65 | 67.2× | 4.0× |
-| QUERY last dimension | 246.56 | 207.97 | 1.19× | 1.08× |
-| RANGE 100 WITHSCORES | 96.80 | 64.54 | 1.50× | 1.16× |
-| UNIONSTORE 4 inputs, SUM | 56914.6 | 19856.6 | 2.87× | 2.86× |
-| DIFFSTORE 2 identical member sets | 1544.4 | 1057.6 | 1.46× | 1.44× |
-
-UNION aggregates packed items in its temporary hashtable before inserting each
-final item into the tree once. Set-operation lookups borrow packed input items.
-QUERY intersects dimension-zero bounds, seeks by rank, and compares residual
-filters using ordered bits. Score replies allocate their SDS once.
-
-Random sampling: `--suite random --n 100000 --dims 4 --repeats 7` and
-`--n 1000000 --dims 4 --repeats 5`, with the same server configuration.
-The percentages below are distinct sample sizes relative to cardinality.
-
-| Cardinality / sample | Baseline server ms | Candidate server ms | Server speedup | Client wall speedup |
-|---|---:|---:|---:|---:|
-| 100K / 1% | 0.3595 | 0.2275 | 1.58× | 1.16× |
-| 100K / 10% | 3.6195 | 2.4940 | 1.45× | 1.12× |
-| 100K / 25% | 8.8475 | 3.0570 | 2.89× | 1.30× |
-| 100K / 90% | 25.7370 | 7.2575 | 3.55× | 1.23× |
-| 100K / 100% | 11.2065 | 7.5205 | 1.49× | 1.04× |
-| 1M / 25% | 159.7620 | 63.1235 | 2.53× | 1.36× |
-| 1M / 50% | 355.8225 | 113.4525 | 3.14× | 1.41× |
-| 1M / 90% | 700.6555 | 180.3975 | 3.88× | 1.44× |
-| 1M / 100% | 318.4015 | 201.2140 | 1.58× | 1.09× |
-
-Dense distinct samples walk the tree once into a borrowed-pointer array, then
-use partial Fisher-Yates swaps. The array uses `sizeof(pointer) * N` temporary
-bytes. Sparse samples only store positions needed by future swaps. Single-input
-INTERCARD reads the existing cardinality and clamps LIMIT: 100K inputs went
-from 2.10 ms to below 1 µs; 1M inputs went from 39.52 ms to below 1 µs.
-Sub-microsecond command timers are quantized; no precise speedup is claimed.
-
-POP: `--suite pop --n 5000 --dims 16 --repeats 9` copies the source before
-each repeat, outside the timer. POPMAX count 1 improved from 1.536 to 1.182 µs
-(1.30× server, essentially unchanged client wall time); count 100 improved
-from 102.26 to 75.26 µs (1.36× server, 1.11× client wall time).
-Duplicate sampling has no claimed speedup: a focused alternating comparison
-on 30K / 16 dimensions measured baseline medians 8.96–9.49 µs and candidate
-medians 9.45–9.71 µs, with effectively equal client wall time. It did not
-reproduce the larger apparent slowdown in the short mixed-workload run.
-
-Validation: full integration suite 5906 passed, unit tests 870 passed, final
-ZVSET/ZSET regression 433 passed, ASan/UBSan ZVSET regression 69 passed.
-The full suite used an isolated checkout and a frozen binary; the final
-sparse-map store removal was subsequently covered by the targeted and
-sanitizer runs. Lua was built with ASan only because its unchanged code
-triggers UBSan alignment checks; the changed engine code used both sanitizers.
-Formatting used clang-format-21 because clang-format-18 was unavailable.
-
-Later dimensions still need a candidate scan; large replies remain limited by
-transport and client parsing. These local closed-loop measurements do not
-establish production tail latency. Small timings and three-repeat Tcl throughput
-results vary substantially; the benchmark retains minima and maxima.
+The Cygwin/MSYS paused-process detection fix in `tests/support/util.tcl` is
+required for many process-control tests on this platform. It uses
+`/proc/<pid>/stat` where available and retains the existing `ps` fallback for
+macOS and other platforms without `/proc`.

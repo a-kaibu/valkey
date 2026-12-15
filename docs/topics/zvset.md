@@ -76,6 +76,14 @@ The experimental API includes analogues of the common sorted-set operations:
 Compatibility forms such as `ZVREVRANGE`, `ZVRANGEBYSCORE`, and
 `ZVREVRANGEBYSCORE` are also available.
 
+## `ZVQUERY` limitations
+
+`ZVQUERY` is a filtered scan, not a multidimensional secondary index. Because
+members are ordered lexicographically, only filters on dimension zero can use
+the ordering to narrow the scan. Filters on later dimensions are checked while
+scanning that range, so a selective filter on a non-leading dimension may still
+scan most or all of the key.
+
 ## Experimental status
 
 This data type is part of a proof of concept. Its command syntax, module API,

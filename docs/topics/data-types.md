@@ -60,6 +60,16 @@ For more information, see:
 * [Overview of Sorted Sets](sorted-sets.md)
 * [Sorted Set command reference](../commands/#sorted-set)
 
+## Vector sorted sets (experimental)
+
+[Vector sorted sets](zvset.md) are an experimental sorted-set variant in this
+proof-of-concept branch. Each member is ordered by a vector of scores rather
+than a single scalar score. The command syntax, representation, and persistence
+format are not final and must not be used for production data.
+
+* [Overview of Vector Sorted Sets](zvset.md)
+* [Vector Sorted Set command reference](../commands/#sorted-set)
+
 ## Streams
 
 A [Stream](streams-intro.md) is a data structure that acts like an append-only log.
