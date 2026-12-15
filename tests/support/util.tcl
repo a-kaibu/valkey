@@ -804,6 +804,18 @@ proc process_is_alive pid {
 
 # Return true if the specified process is paused by pause_process.
 proc process_is_paused pid {
+    # Cygwin/MSYS ps(1) marks stopped processes differently, but /proc uses
+    # the Linux state letter. Prefer it where available and keep the ps
+    # fallback for platforms without /proc (notably macOS).
+    if {[file exists "/proc/$pid/stat"]} {
+        set fd [open "/proc/$pid/stat" r]
+        set stat [read $fd]
+        close $fd
+        set comm_end [string last ")" $stat]
+        set rest [string trimleft [string range $stat [expr {$comm_end + 1}] end]]
+        set state [string index $rest 0]
+        return [expr {$state eq "T" || $state eq "t"}]
+    }
     return [string match {*T*} [lindex [exec ps j $pid] 16]]
 }
 
