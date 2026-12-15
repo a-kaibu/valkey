@@ -1497,3 +1497,63 @@ start_server {tags {"zvset-encoding needs:debug"}} {
         assert_equal [r debug digest-value b{e}] [r debug digest-value c{e}]
     }
 }
+
+start_server {config "minimal.conf" tags {"zvset" "external:skip"} overrides {io-threads 4 io-threads-always-active yes zset-max-listpack-entries 0}} {
+    test "ZV nested prefetch - ZVSCORE correctness with pipelined commands" {
+        for {set i 0} {$i < 200} {incr i} {
+            r zvadd myzvset "$i#1" "member:$i"
+        }
+        assert_encoding btree myzvset
+
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < 50} {incr i} {
+            $rd zvscore myzvset "member:$i"
+        }
+        $rd flush
+        for {set i 0} {$i < 50} {incr i} {
+            assert_equal "$i#1" [$rd read]
+        }
+        $rd close
+    }
+
+    test "ZV nested prefetch - short members are looked up safely" {
+        # Like zset, the zvset hashtable stores packed [scores][element]
+        # items, so plain member lookup keys must be marked before the
+        # hash/compare callbacks read them.
+        foreach m {a bb ccc dddd eeeee ffffff ggggggg} {
+            r zvadd shortzvset "[string length $m]#1" $m
+        }
+        for {set i 0} {$i < 200} {incr i} { r zvadd shortzvset "$i#1" "member:$i" }
+        assert_encoding btree shortzvset
+
+        set clients {}
+        for {set c 0} {$c < 8} {incr c} {
+            set rd [valkey_deferring_client]
+            lappend clients $rd
+            foreach m {a bb ccc dddd eeeee ffffff ggggggg} { $rd zvscore shortzvset $m }
+            $rd flush
+        }
+        foreach rd $clients {
+            foreach m {a bb ccc dddd eeeee ffffff ggggggg} {
+                assert_equal "[string length $m]#1" [$rd read]
+            }
+            $rd close
+        }
+    }
+
+    test "ZV nested prefetch - compact encoding skips the missing inner table" {
+        r config set zset-max-listpack-entries 128
+        r zvadd compactzvset 1#1 a
+        assert_encoding compact compactzvset
+
+        set rd [valkey_deferring_client]
+        for {set i 0} {$i < 20} {incr i} {
+            $rd zvscore compactzvset a
+        }
+        $rd flush
+        for {set i 0} {$i < 20} {incr i} {
+            assert_equal {1#1} [$rd read]
+        }
+        $rd close
+    }
+}

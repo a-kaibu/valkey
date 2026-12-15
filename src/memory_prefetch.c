@@ -11,11 +11,12 @@
 #include "memory_prefetch.h"
 #include "server.h"
 #include "io_threads.h"
+#include "zvset.h"
 
 typedef enum {
     PREFETCH_ENTRY,        /* Initial state, prefetch entries associated with the given key's hash */
     PREFETCH_VALUE,        /* prefetch the value object of the entry found in the previous step */
-    PREFETCH_VALUE_NESTED, /* nested prefetch of inner hashtable for hash/zset types */
+    PREFETCH_VALUE_NESTED, /* nested prefetch of inner hashtable for hash/zset/zvset types */
     PREFETCH_DONE          /* Indicates that prefetching for this key is complete */
 } PrefetchState;
 
@@ -28,9 +29,9 @@ typedef enum {
 typedef struct KeyPrefetchInfo {
     PrefetchState state; /* Current state of the prefetch operation */
     hashtableIncrementalFindState hashtab_state;
-    /* Fields for nested prefetching of inner hashtables (hash/zset) */
+    /* Fields for nested prefetching of inner hashtables (hash/zset/zvset) */
     robj *member;      /* field/member to look up in the inner table, NULL if none */
-    int inner_is_zset; /* inner table is a zset index: lookup keys need marking */
+    int inner_is_zset; /* inner table is a zset-like index: lookup keys need marking */
     NestedPrefetchPhase nested_phase;
     hashtableIncrementalFindState inner_hashtab_state;
 } KeyPrefetchInfo;
@@ -143,8 +144,9 @@ static void initBatchInfo(hashtable **tables) {
 /* A key is eligible for nested prefetch when its command supplied a member and the
  * value is backed by a hashtable we can look the member up in. */
 static inline int canNestedPrefetch(KeyPrefetchInfo *info, robj *val) {
-    return info->member != NULL && (val->encoding == OBJ_ENCODING_HASHTABLE ||
-                                    (val->type == OBJ_ZSET && val->encoding == OBJ_ENCODING_BTREE));
+    return info->member != NULL &&
+           (val->encoding == OBJ_ENCODING_HASHTABLE ||
+            ((val->type == OBJ_ZSET || val->type == OBJ_ZVSET) && val->encoding == OBJ_ENCODING_BTREE));
 }
 
 /* Advance the main-hashtable find and pick the next state once the entry is found. */
@@ -157,7 +159,7 @@ static void prefetchEntry(KeyPrefetchInfo *info) {
     }
 }
 
-/* Prefetch the entry's value object, then hand hash and zset keys to the nested path. */
+/* Prefetch the entry's value object, then hand hash, zset and zvset keys to the nested path. */
 static void prefetchValue(KeyPrefetchInfo *info) {
     void *entry;
     if (hashtableIncrementalFindGetResult(&info->hashtab_state, &entry)) {
@@ -177,7 +179,7 @@ static void prefetchValue(KeyPrefetchInfo *info) {
     markKeyAsdone(info);
 }
 
-/* Nested prefetch: walk the inner hashtable for hash/zset types using a phased
+/* Nested prefetch: walk the inner hashtable for hash/zset/zvset types using a phased
  * approach (INIT -> STEP [-> VALUE]) to amortize cache misses across commands
  * in the batch. Prefetches the single member supplied by the command. The VALUE
  * phase runs only for non-embedded hash values. */
@@ -199,13 +201,17 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
             zset *zs = objectGetVal(val);
             inner_ht = zs->ht;
             info->inner_is_zset = 1;
+        } else if (val->type == OBJ_ZVSET && val->encoding == OBJ_ENCODING_BTREE) {
+            zvset *zs = objectGetVal(val);
+            inner_ht = zs->ht;
+            info->inner_is_zset = 1;
         }
         if (!inner_ht || hashtableSize(inner_ht) == 0) {
             markKeyAsdone(info);
             return;
         }
-        /* The zset hashtable stores packed [score][element] items, so a plain sds
-         * lookup key must be marked for the callbacks to read it as an element. */
+        /* The zset/zvset hashtables store packed [score][element] items, so a plain
+         * sds lookup key must be marked for the callbacks to read it as an element. */
         sds member = objectGetVal(info->member);
         if (info->inner_is_zset) zsetMarkLookupKey(member);
         hashtableIncrementalFindInit(&info->inner_hashtab_state, inner_ht, member);
@@ -226,7 +232,7 @@ static void prefetchValueNested(KeyPrefetchInfo *info) {
             return;
         }
         /* Only non-embedded hash values have a separate value pointer worth
-         * prefetching; embedded values and zset/set skip the VALUE phase. */
+         * prefetching; embedded values and zset/zvset/set skip the VALUE phase. */
         if (val->type == OBJ_HASH) {
             void *inner_entry;
             if (hashtableIncrementalFindGetResult(&info->inner_hashtab_state, &inner_entry) && inner_entry &&
