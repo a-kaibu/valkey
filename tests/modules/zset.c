@@ -215,6 +215,24 @@ int zset_walk(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return VALKEYMODULE_OK;
 }
 
+/* ZSET.KEYINFO key
+ *
+ * Replies with the numeric ValkeyModule_KeyType() and ValkeyModule_ValueLength()
+ * values for any key type. Useful for verifying that native types are exposed
+ * correctly to modules.
+ */
+int zset_keyinfo(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ);
+    int type = ValkeyModule_KeyType(key);
+    size_t length = ValkeyModule_ValueLength(key);
+    ValkeyModule_CloseKey(key);
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithLongLong(ctx, type);
+    ValkeyModule_ReplyWithLongLong(ctx, (long long)length);
+    return VALKEYMODULE_OK;
+}
+
 /* ZSET.CLOSE_AFTER_CALL key src
  *
  * Opens 'key' for writing, overwrites it through ValkeyModule_Call with
@@ -267,6 +285,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
 
     if (ValkeyModule_CreateCommand(ctx, "zset.walk", zset_walk, "readonly",
+                                  1, 1, 1) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+
+    if (ValkeyModule_CreateCommand(ctx, "zset.keyinfo", zset_keyinfo, "readonly",
                                   1, 1, 1) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
 

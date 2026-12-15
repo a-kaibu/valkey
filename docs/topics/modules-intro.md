@@ -664,10 +664,15 @@ It returns one of the following values:
     VALKEYMODULE_KEYTYPE_HASH
     VALKEYMODULE_KEYTYPE_SET
     VALKEYMODULE_KEYTYPE_ZSET
+    VALKEYMODULE_KEYTYPE_MODULE
+    VALKEYMODULE_KEYTYPE_STREAM
+    VALKEYMODULE_KEYTYPE_PATH_HASH
+    VALKEYMODULE_KEYTYPE_ZVSET
 
-The above are just the usual Valkey key types, with the addition of an empty
-type, that signals the key pointer is associated with an empty key that
-does not yet exists.
+The above are the Valkey key types, with the addition of an empty type that
+signals the key pointer is associated with an empty key that does not yet
+exist. Not every key type has type-specific low-level module APIs; use
+`ValkeyModule_Call()` for types without a dedicated API.
 
 ## Creating new keys
 

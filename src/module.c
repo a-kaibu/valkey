@@ -4482,6 +4482,7 @@ void VM_CloseKey(ValkeyModuleKey *key) {
  * - VALKEYMODULE_KEYTYPE_MODULE
  * - VALKEYMODULE_KEYTYPE_STREAM
  * - VALKEYMODULE_KEYTYPE_PATH_HASH
+ * - VALKEYMODULE_KEYTYPE_ZVSET
  *
  * If the key pointer is NULL then VALKEYMODULE_KEYTYPE_EMPTY is returned. */
 int VM_KeyType(ValkeyModuleKey *key) {
@@ -4497,6 +4498,7 @@ int VM_KeyType(ValkeyModuleKey *key) {
     case OBJ_MODULE: return VALKEYMODULE_KEYTYPE_MODULE;
     case OBJ_STREAM: return VALKEYMODULE_KEYTYPE_STREAM;
     case OBJ_PATH_HASH: return VALKEYMODULE_KEYTYPE_PATH_HASH;
+    case OBJ_ZVSET: return VALKEYMODULE_KEYTYPE_ZVSET;
     default: return VALKEYMODULE_KEYTYPE_EMPTY;
     }
 }
@@ -4516,6 +4518,7 @@ size_t VM_ValueLength(ValkeyModuleKey *key) {
     case OBJ_HASH: return hashTypeLength(key->value);
     case OBJ_STREAM: return streamLength(key->value);
     case OBJ_PATH_HASH: return raxSize(((pathHashObject *)objectGetVal(key->value))->index);
+    case OBJ_ZVSET: return zvsetObjectLength(key->value);
     default: return 0;
     }
 }

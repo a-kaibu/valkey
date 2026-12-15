@@ -185,6 +185,16 @@ start_server {tags {"modules"}} {
     }
     r config set zset-max-listpack-entries 128
 
+    test "Module key type and length expose zvset distinctly" {
+        r del zk zmissing zscalar
+        assert_equal {0 0} [r zset.keyinfo zmissing]
+        r zadd zscalar 1 member 2 other
+        assert_equal {5 2} [r zset.keyinfo zscalar]
+        r zvadd zk 1#2 member
+        assert_equal {9 1} [r zset.keyinfo zk]
+        assert_error "WRONGTYPE Operation against a key*" {r zset.members zk}
+    }
+
     test "Unload the module - zset" {
         assert_equal {OK} [r module unload zset]
     }
