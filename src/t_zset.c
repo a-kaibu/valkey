@@ -1574,6 +1574,9 @@ typedef struct {
     unsigned int elen;
     long long ell;
     double score;
+    /* For btree zset inputs, the packed ordered-index item being iterated.
+     * It is already in the zset hashtable key format. */
+    OrderedIndexItem *packed_item;
 } zsetopval;
 
 typedef union _iterset iterset;
@@ -1735,6 +1738,7 @@ static int zuiNext(zsetopsrc *op, zsetopval *val) {
             val->estr = (unsigned char *)val_ele_ptr;
             val->elen = val_ele_len;
             val->score = orderedIndexItemGetScore(it->sl.node);
+            val->packed_item = it->sl.node;
         } else {
             serverPanic("Unknown sorted set encoding");
         }
@@ -1774,6 +1778,20 @@ static sds zuiNewSdsFromValue(zsetopval *val) {
     }
 }
 
+/* Return the element bytes represented by val, materializing integer values
+ * when necessary. The returned pointer is valid until the next zuiNext() call
+ * or zuiDiscardDirtyValue() for the same value. */
+static void zuiGetElement(zsetopval *val, const char **ele, size_t *elen) {
+    if (val->ele == NULL && val->estr == NULL) zuiSdsFromValue(val);
+    if (val->ele != NULL) {
+        *ele = val->ele;
+        *elen = sdslen(val->ele);
+    } else {
+        *ele = (const char *)val->estr;
+        *elen = val->elen;
+    }
+}
+
 /* Find value pointed to by val in the source pointer to by op. When found,
  * return 1 and store its score in target. Return 0 otherwise. */
 static int zuiFind(zsetopsrc *op, zsetopval *val, double *score) {
@@ -1790,9 +1808,8 @@ static int zuiFind(zsetopsrc *op, zsetopval *val, double *score) {
             return 0;
         }
     } else if (op->type == OBJ_ZSET) {
-        zuiSdsFromValue(val);
-
         if (op->encoding == OBJ_ENCODING_LISTPACK) {
+            zuiSdsFromValue(val);
             if (zzlFind(objectGetVal(op->subject), val->ele, score) != NULL) {
                 /* Score is already set by zzlFind. */
                 return 1;
@@ -1802,9 +1819,18 @@ static int zuiFind(zsetopsrc *op, zsetopval *val, double *score) {
         } else if (op->encoding == OBJ_ENCODING_BTREE) {
             zset *zs = objectGetVal(op->subject);
             void *entry;
-            zsetMarkLookupKey(val->ele);
-            int found = hashtableFind(zs->ht, val->ele, &entry);
-            zsetUnmarkLookupKey(val->ele);
+            int found;
+            if (val->packed_item != NULL) {
+                /* A packed btree input item is already in the
+                 * hashtable key format, so avoid copying it to a temporary
+                 * SDS just for lookup. */
+                found = hashtableFind(zs->ht, val->packed_item, &entry);
+            } else {
+                sds lookup = zuiSdsFromValue(val);
+                zsetMarkLookupKey(lookup);
+                found = hashtableFind(zs->ht, lookup, &entry);
+                zsetUnmarkLookupKey(lookup);
+            }
             if (found) {
                 OrderedIndexItem *node = entry;
                 *score = orderedIndexItemGetScore(node);
@@ -1890,7 +1916,6 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
     int j;
     zsetopval zval;
     OrderedIndexItem *znode;
-    sds tmp;
 
     /* With algorithm 1 it is better to order the sets to subtract
      * by decreasing size, so that we are more likely to find
@@ -1916,12 +1941,13 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         }
 
         if (!exists) {
-            tmp = zuiNewSdsFromValue(&zval);
-            znode = orderedIndexInsert(dstzset->oi, zval.score, tmp, sdslen(tmp));
+            const char *ele;
+            size_t elelen;
+            zuiGetElement(&zval, &ele, &elelen);
+            znode = orderedIndexInsert(dstzset->oi, zval.score, ele, elelen);
             hashtableAdd(dstzset->ht, znode);
-            if (sdslen(tmp) > *maxelelen) *maxelelen = sdslen(tmp);
-            (*totelelen) += sdslen(tmp);
-            sdsfree(tmp);
+            if (elelen > *maxelelen) *maxelelen = elelen;
+            (*totelelen) += elelen;
         }
     }
     zuiClearIterator(&src[0]);
@@ -1958,9 +1984,10 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
         zuiInitIterator(&src[j]);
         while (zuiNext(&src[j], &zval)) {
             if (j == 0) {
-                tmp = zuiNewSdsFromValue(&zval);
-                znode = orderedIndexInsert(dstzset->oi, zval.score, tmp, sdslen(tmp));
-                sdsfree(tmp);
+                const char *ele;
+                size_t elelen;
+                zuiGetElement(&zval, &ele, &elelen);
+                znode = orderedIndexInsert(dstzset->oi, zval.score, ele, elelen);
                 hashtableAdd(dstzset->ht, znode);
                 cardinality++;
             } else {
@@ -2058,7 +2085,6 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
     int aggregate = REDIS_AGGR_SUM;
     zsetopsrc *src;
     zsetopval zval;
-    sds tmp;
     size_t maxelelen = 0, totelelen = 0;
     robj *dstobj = NULL;
     zset *dstzset = NULL;
@@ -2219,12 +2245,13 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
                         break;
                     }
                 } else if (j == setnum) {
-                    tmp = zuiNewSdsFromValue(&zval);
-                    OrderedIndexItem *znode = orderedIndexInsert(dstzset->oi, score, tmp, sdslen(tmp));
+                    const char *ele;
+                    size_t elelen;
+                    zuiGetElement(&zval, &ele, &elelen);
+                    OrderedIndexItem *znode = orderedIndexInsert(dstzset->oi, score, ele, elelen);
                     hashtableAdd(dstzset->ht, znode);
-                    totelelen += sdslen(tmp);
-                    if (sdslen(tmp) > maxelelen) maxelelen = sdslen(tmp);
-                    sdsfree(tmp);
+                    totelelen += elelen;
+                    if (elelen > maxelelen) maxelelen = elelen;
                 }
             }
             zuiClearIterator(&src[0]);
@@ -2247,18 +2274,28 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
                 double score = src[i].weight * zval.score;
                 if (isnan(score)) score = 0;
 
-                /* Search for this element in the accumulating dictionary. */
-                sds sdsval = zuiSdsFromValue(&zval);
+                /* Search for this element in the accumulating dictionary.
+                 * A btree input item is already in the hashtable key format,
+                 * so it does not need a temporary SDS copy. */
+                void *lookup_key;
+                sds lookup_sds = NULL;
+                if (zval.packed_item != NULL) {
+                    lookup_key = zval.packed_item;
+                } else {
+                    lookup_sds = zuiSdsFromValue(&zval);
+                    zsetMarkLookupKey(lookup_sds);
+                    lookup_key = lookup_sds;
+                }
                 hashtablePosition position;
                 /* If we don't have it, we need to create a new entry. */
                 void *existing;
-                zsetMarkLookupKey(sdsval);
-                int is_new = hashtableFindPositionForInsert(dstzset->ht, sdsval, &position, &existing);
-                zsetUnmarkLookupKey(sdsval);
+                int is_new = hashtableFindPositionForInsert(dstzset->ht, lookup_key, &position, &existing);
+                if (lookup_sds) zsetUnmarkLookupKey(lookup_sds);
                 if (is_new) {
-                    sds tmp_ele = zuiNewSdsFromValue(&zval);
-                    OrderedIndexItem *new_node = orderedIndexItemCreate(score, tmp_ele, sdslen(tmp_ele));
-                    sdsfree(tmp_ele);
+                    const char *ele;
+                    size_t elelen;
+                    zuiGetElement(&zval, &ele, &elelen);
+                    OrderedIndexItem *new_node = orderedIndexItemCreate(score, ele, elelen);
                     hashtableInsertAtPosition(dstzset->ht, new_node, &position);
                     /* Remember the longest single element encountered,
                      * to understand if it's possible to convert to listpack
@@ -2282,16 +2319,24 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
             zuiClearIterator(&src[i]);
         }
 
-        /* Step 2: Insert all detached items into the ordered index */
-        hashtableIterator iter;
-        hashtableInitIterator(&iter, dstzset->ht, 0);
+        /* Step 2: Insert all detached items into the ordered index in sorted
+         * order, so the tree can use its ordered-insert fast paths. The
+         * temporary pointer array costs O(result cardinality), but inserting
+         * in order also produces densely packed leaves and reduces the final
+         * tree memory. */
+        size_t item_count = hashtableSize(dstzset->ht);
+        if (item_count > 0) {
+            OrderedIndexItem **items = zmalloc(sizeof(*items) * item_count);
+            hashtableIterator iter;
+            hashtableInitIterator(&iter, dstzset->ht, 0);
 
-        void *next;
-        while (hashtableNext(&iter, &next)) {
-            OrderedIndexItem *node = next;
-            orderedIndexInsertItem(dstzset->oi, node);
+            void *next;
+            size_t item_pos = 0;
+            while (hashtableNext(&iter, &next)) items[item_pos++] = next;
+            hashtableCleanupIterator(&iter);
+            orderedIndexInsertItems(dstzset->oi, items, item_count);
+            zfree(items);
         }
-        hashtableCleanupIterator(&iter);
     } else if (op == SET_OP_DIFF) {
         zdiff(src, setnum, dstzset, &maxelelen, &totelelen);
     } else {
