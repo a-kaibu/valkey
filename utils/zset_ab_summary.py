@@ -46,6 +46,8 @@ def load_ir(directory, tsv):
     --dump-before=echoCommand and the benchmark (--callgrind 1, one repeat)
     sent an ECHO before and after each case's payload, so dumps 2, 4, 6, ...
     hold the payloads of the cases in the order of the benchmark output."""
+    if not os.path.exists(tsv):
+        return {}
     labels = [line.split("\t")[0] for line in open(tsv) if not line.startswith(("#", "case"))]
     totals = {}
     for path in glob.glob(os.path.join(directory, "cg.out.*")):
