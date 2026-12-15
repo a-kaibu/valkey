@@ -626,11 +626,15 @@ size_t zvsetAllocSize(zvset *zs, size_t sample_size) {
 }
 
 void zvsetInitIterator(zvsetIterator *it, zvset *zs) {
+    if (zvsetIsCompact(zs)) {
+        serverAssert(zs->count == 0 || zs->items != NULL);
+    } else {
+        fbtreeInitIterator(&it->it, zs->tree);
+    }
     it->zs = zs;
     it->pos = 0;
     it->fresh = 1;
     it->unordered = 0;
-    if (!zvsetIsCompact(zs)) fbtreeInitIterator(&it->it, zs->tree);
 }
 
 void zvsetInitUnorderedIterator(zvsetIterator *it, zvset *zs) {
