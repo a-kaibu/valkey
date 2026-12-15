@@ -877,11 +877,17 @@ foreach testType {Successful Aborted} {
                         set rd_replica [valkey_deferring_client -1]
                         $replica config set lua-time-limit 10
                         $rd_replica eval {while true do end} 0
-                        after 200
-                        assert_error {BUSY*} {$replica ping}
+                        wait_for_condition 100 100 {
+                            [catch {$replica ping} err] == 1 && [string match {BUSY*} $err]
+                        } else {
+                            fail "Replica did not enter BUSY state"
+                        }
                         $replica script kill
-                        after 200 ; # Give some time to Lua to call the hook again...
-                        assert_equal [$replica ping] "PONG"
+                        wait_for_condition 100 100 {
+                            [catch {$replica ping} err] == 0 && $err eq "PONG"
+                        } else {
+                            fail "Replica did not leave BUSY state"
+                        }
                         $rd_replica close
                     }
 
