@@ -261,6 +261,7 @@ static inline void createFileEvent(aeEventLoop *eventLoop, int fd, int mask, aeF
 /* Prototypes */
 static void writeHandler(aeEventLoop *el, int fd, void *privdata, int mask);
 static void createMissingClients(client c);
+static aeEventLoop *createBenchmarkEventLoop(void);
 static benchmarkThread *createBenchmarkThread(int index);
 static void freeBenchmarkThread(benchmarkThread *thread);
 static void freeBenchmarkThreads(void);
@@ -1435,11 +1436,26 @@ static void benchmark(const char *title, char *cmd, int len) {
 
 /* Thread functions. */
 
+/* Create an event loop large enough for the benchmark's historical worst-case
+ * client count. Select-based event loops cannot exceed FD_SETSIZE, so retry
+ * with the largest fd_set size when the full size is unavailable. */
+static aeEventLoop *createBenchmarkEventLoop(void) {
+    aeEventLoop *el = aeCreateEventLoop(1024 * 10);
+#ifdef FD_SETSIZE
+    if (el == NULL && FD_SETSIZE > 1) el = aeCreateEventLoop(FD_SETSIZE - 1);
+#endif
+    if (el == NULL) {
+        fprintf(stderr, "FATAL: Failed to create the benchmark event loop.\n");
+        exit(1);
+    }
+    return el;
+}
+
 static benchmarkThread *createBenchmarkThread(int index) {
     benchmarkThread *thread = zmalloc(sizeof(*thread));
     if (thread == NULL) return NULL;
     thread->index = index;
-    thread->el = aeCreateEventLoop(1024 * 10);
+    thread->el = createBenchmarkEventLoop();
     thread->paused_clients = listCreate();
     hdr_init(CONFIG_LATENCY_HISTOGRAM_MIN_VALUE,         // Minimum value
              CONFIG_LATENCY_HISTOGRAM_MAX_VALUE,         // Maximum value
@@ -2419,7 +2435,7 @@ int main(int argc, char **argv) {
     config.warmup_duration = -1;
     config.current_warmup_duration = -1;
     config.liveclients = 0;
-    config.el = aeCreateEventLoop(1024 * 10);
+    config.el = createBenchmarkEventLoop();
     aeCreateTimeEvent(config.el, 1, showThroughput, NULL, NULL);
     config.keepalive = 1;
     config.datasize = 3;
