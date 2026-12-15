@@ -6,6 +6,7 @@
 
 #include "server.h"
 #include "zvset.h"
+#include "sortable_score.h"
 #include "sds.h"
 #include "hashtable.h"
 #include "mt19937-64.h"
@@ -1260,7 +1261,7 @@ static int zvQueryParseBound(const char *str, size_t len, int is_min, uint64_t *
     }
     double v;
     if (zvComponentIsHex(str, len) || !string2d(str, len, &v)) return C_ERR;
-    *val = ntohu64(zvScoreToSortable(v));
+    *val = ntohu64(sortableScoreEncode(v));
     return C_OK;
 }
 
@@ -1635,7 +1636,7 @@ static void zvsetopGenericCommand(client *c, robj *dstkey, int numkeysIndex, int
                      * score can be updated in place before ordering. */
                     sds item = *slot;
                     for (int d = 0; d < dims; d++) {
-                        uint64_t score = zvScoreToSortable(scratch_a->values[d]);
+                        uint64_t score = sortableScoreEncode(scratch_a->values[d]);
                         memcpy(item + 1 + (size_t)d * 8, &score, sizeof(score));
                     }
                 }

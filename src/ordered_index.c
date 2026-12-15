@@ -14,7 +14,7 @@
 #include "server.h"
 #include "ordered_index.h"
 #include "fbtree.h"
-#include "endianconv.h"
+#include "sortable_score.h"
 #include <math.h>
 
 static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
@@ -25,45 +25,9 @@ static_assert(sizeof(OrderedIndexIterator) >= sizeof(fbtreeIterator),
 /* Forward declarations for range seek helpers. */
 static sds packLexBound(uint64_t score_prefix, const_sds element);
 
-/* ==========================================================================
- * Score Normalization
- * Converts IEEE 754 double to a sortable 8-byte big-endian representation.
- * Lexicographic byte comparison matches numeric order after transformation.
- * ========================================================================== */
-
-static inline uint64_t scoreToSortable(double score) {
-    /* NaN has no position in a total order and would map past one of the
-     * infinities; every entry point rejects it before it gets here. */
-    serverAssert(!isnan(score));
-    /* Collapse IEEE negative zero into positive zero: the two compare equal
-     * numerically but differ in bit pattern, and equal scores must map to a
-     * single tree key for score-range comparisons to match. */
-    if (score == 0.0) score = 0.0;
-    uint64_t bits;
-    memcpy(&bits, &score, sizeof(bits));
-    if (bits & (1ULL << 63)) {
-        bits = ~bits;
-    } else {
-        bits ^= (1ULL << 63);
-    }
-    return htonu64(bits);
-}
-
-static inline double sortableToScore(uint64_t be) {
-    uint64_t bits = ntohu64(be);
-    if (bits & (1ULL << 63)) {
-        bits ^= (1ULL << 63);
-    } else {
-        bits = ~bits;
-    }
-    double score;
-    memcpy(&score, &bits, sizeof(score));
-    return score;
-}
-
 /* Pack score and element into sds: [8-byte sortable score][element] */
 static sds packScoreElement(double score, const char *ele, size_t ele_len) {
-    uint64_t sortable = scoreToSortable(score);
+    uint64_t sortable = sortableScoreEncode(score);
     size_t total = SCORE_SIZE + ele_len;
     sds packed = sdsnewlen(NULL, total);
     memcpy(packed, &sortable, SCORE_SIZE);
@@ -79,7 +43,7 @@ static inline const char *unpackElement(const_sds packed, size_t *len) {
 static inline double unpackScore(const_sds packed) {
     uint64_t sortable;
     memcpy(&sortable, packed, SCORE_SIZE);
-    return sortableToScore(sortable);
+    return sortableScoreDecode(sortable);
 }
 
 /* ==========================================================================
@@ -133,7 +97,7 @@ OrderedIndexItem *orderedIndexItemCreate(double score, const char *ele, size_t l
 }
 
 void orderedIndexItemSetScore(OrderedIndexItem *item, double score) {
-    uint64_t sortable = scoreToSortable(score);
+    uint64_t sortable = sortableScoreEncode(score);
     memcpy((char *)item, &sortable, SCORE_SIZE);
 }
 
@@ -161,15 +125,15 @@ static void rangeDeleteCallback(sds item, void *ctx) {
 }
 
 /* A NaN bound compares false against every score, so such a range is empty;
- * scoreToSortable would otherwise map it beyond one of the infinities. */
+ * sortableScoreEncode would otherwise map it beyond one of the infinities. */
 static inline bool scoreRangeIsEmpty(double min, double max, bool min_ex, bool max_ex) {
     return isnan(min) || isnan(max) || min > max || (min == max && (min_ex || max_ex));
 }
 
 unsigned long orderedIndexDeleteRangeByScore(OrderedIndex *oi, double min, double max, bool min_ex, bool max_ex, OrderedIndexOnDelete on_delete, void *privdata) {
     if (scoreRangeIsEmpty(min, max, min_ex, max_ex)) return 0;
-    uint64_t min_sortable = scoreToSortable(min);
-    uint64_t max_sortable = scoreToSortable(max);
+    uint64_t min_sortable = sortableScoreEncode(min);
+    uint64_t max_sortable = sortableScoreEncode(max);
     rangeDeleteArgs args = {on_delete, privdata};
     return fbtreeDeleteRangeByScore((fbtreeIndex *)oi, (const char *)&min_sortable, (const char *)&max_sortable, min_ex, max_ex, rangeDeleteCallback, &args);
 }
@@ -357,8 +321,8 @@ unsigned long orderedIndexCountScoreRange(const OrderedIndex *oi, double min, do
      * the tree key, then count in one shared descent. Boundary inclusivity is
      * resolved at the leaf by fbtreeCountRangeByScore (min_ex/max_ex), so no
      * next-representable-score nudging is needed here. */
-    uint64_t lo = scoreToSortable(min);
-    uint64_t hi = scoreToSortable(max);
+    uint64_t lo = sortableScoreEncode(min);
+    uint64_t hi = sortableScoreEncode(max);
     return fbtreeCountRangeByScore(fbt, (const char *)&lo, (const char *)&hi, min_ex, max_ex);
 }
 
@@ -526,16 +490,16 @@ void orderedIndexSeekToScoreRange(OrderedIndexIterator *iter, double min, double
 
     uint64_t sortable;
     if (offset >= 0) {
-        sortable = scoreToSortable(min);
+        sortable = sortableScoreEncode(min);
         if (min_ex) {
-            /* Next representable score: scoreToSortable is order-preserving, so
+            /* Next representable score: sortableScoreEncode is order-preserving, so
              * +1 in native byte order is nextafter(score, +inf). */
             uint64_t native = ntohu64(sortable);
             native++;
             sortable = htonu64(native);
         }
     } else {
-        sortable = scoreToSortable(max);
+        sortable = sortableScoreEncode(max);
         if (!max_ex) {
             /* Next representable score — seek past max so prev() returns it. */
             uint64_t native = ntohu64(sortable);

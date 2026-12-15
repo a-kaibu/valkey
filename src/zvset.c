@@ -5,39 +5,12 @@
 #include "fbtree.h"
 #include "zmalloc.h"
 #include "util.h"
+#include "sortable_score.h"
 
 #include <string.h>
 #include <strings.h>
 #include <math.h>
 #include <arpa/inet.h>
-
-/* Keep in sync with ordered_index.c score normalization. It is duplicated
- * rather than exported because OrderedIndex hides its packed-key
- * representation behind an implementation-agnostic interface. */
-uint64_t zvScoreToSortable(double score) {
-    serverAssert(!isnan(score));
-    if (score == 0.0) score = 0.0;
-    uint64_t bits;
-    memcpy(&bits, &score, sizeof(bits));
-    if (bits & (1ULL << 63)) {
-        bits = ~bits;
-    } else {
-        bits ^= (1ULL << 63);
-    }
-    return htonu64(bits);
-}
-
-double zvSortableToScore(uint64_t sortable) {
-    uint64_t bits = ntohu64(sortable);
-    if (bits & (1ULL << 63)) {
-        bits ^= (1ULL << 63);
-    } else {
-        bits = ~bits;
-    }
-    double score;
-    memcpy(&score, &bits, sizeof(score));
-    return score;
-}
 
 /* Fast path for the common integer component: an optional '-' and at most
  * 15 digits, which a double holds exactly. Returns 0 for anything else,
@@ -180,7 +153,7 @@ static int zvScoreBoundFit(zvScoreBound *bound, uint8_t dims) {
 static size_t zvEncodePrefix(const double *values, uint8_t dims, char *buf) {
     buf[0] = (char)dims;
     for (int i = 0; i < dims; i++) {
-        uint64_t sortable = zvScoreToSortable(values[i]);
+        uint64_t sortable = sortableScoreEncode(values[i]);
         memcpy(buf + 1 + (size_t)i * 8, &sortable, 8);
     }
     return 1 + (size_t)dims * 8;
@@ -951,7 +924,7 @@ sds zvItemCreate(const zvScore *score, const char *member, size_t member_len) {
     sds item = sdsnewlen(NULL, total);
     item[0] = (char)score->len;
     for (int i = 0; i < score->len; i++) {
-        uint64_t sortable = zvScoreToSortable(score->values[i]);
+        uint64_t sortable = sortableScoreEncode(score->values[i]);
         memcpy(item + 1 + (size_t)i * 8, &sortable, 8);
     }
     memcpy(item + 1 + (size_t)score->len * 8, member, member_len);
@@ -975,7 +948,7 @@ double zvItemScoreAt(const_sds item, uint8_t dimension) {
     serverAssert(dimension < dims);
     uint64_t sortable;
     memcpy(&sortable, item + 1 + (size_t)dimension * 8, 8);
-    return zvSortableToScore(sortable);
+    return sortableScoreDecode(sortable);
 }
 
 /* Packed scores are canonical and byte ordered, so equality and GT/LT
@@ -985,7 +958,7 @@ int zvItemScoreCompare(const_sds item, const zvScore *score) {
     /* Encoding every component and doing one memcmp is cheaper than a
      * memcmp per component, even when an early component differs. */
     uint64_t encoded[ZVSET_MAX_DIMENSIONS];
-    for (int i = 0; i < score->len; i++) encoded[i] = zvScoreToSortable(score->values[i]);
+    for (int i = 0; i < score->len; i++) encoded[i] = sortableScoreEncode(score->values[i]);
     return memcmp(item + 1, encoded, (size_t)score->len * sizeof(uint64_t));
 }
 
@@ -1005,7 +978,7 @@ size_t zvItemFormatScoreBuf(const_sds item, char *buf) {
         uint64_t sortable;
         memcpy(&sortable, item + 1 + (size_t)i * 8, sizeof(sortable));
         if (i > 0) buf[len++] = '#';
-        len += (size_t)d2string(buf + len, ZVSET_SCORE_BUFLEN - len, zvSortableToScore(sortable));
+        len += (size_t)d2string(buf + len, ZVSET_SCORE_BUFLEN - len, sortableScoreDecode(sortable));
     }
     return len;
 }
@@ -1111,7 +1084,7 @@ static void zvsetItemToScore(const_sds item, zvScore *out) {
     for (int i = 0; i < dims; i++) {
         uint64_t sortable;
         memcpy(&sortable, item + 1 + (size_t)i * 8, 8);
-        out->values[i] = zvSortableToScore(sortable);
+        out->values[i] = sortableScoreDecode(sortable);
     }
 }
 

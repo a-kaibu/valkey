@@ -173,10 +173,6 @@ unsigned long zvsetRankByScore(zvset *zs, const zvScore *score, int reverse);
 typedef void (*zvRangeEmit)(void *ctx, const_sds item);
 void zvIterateRange(zvset *zs, unsigned long lo, unsigned long hi, int reverse, long offset, long count, zvRangeEmit emit, void *ctx);
 
-/* double <-> sortable conversion (same rule as ordered_index.c). */
-uint64_t zvScoreToSortable(double score);
-double zvSortableToScore(uint64_t sortable);
-
 /* Packed item helpers. */
 sds zvItemCreate(const zvScore *score, const char *member, size_t member_len);
 uint8_t zvItemDimensions(const_sds item);
