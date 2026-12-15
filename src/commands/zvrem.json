@@ -3,7 +3,7 @@
         "summary": "Removes one or more members from a ZVSET.",
         "complexity": "O(log(N)) for each member removed.",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -3,
         "function": "zvremCommand",
         "command_flags": [

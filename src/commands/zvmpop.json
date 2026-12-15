@@ -3,7 +3,7 @@
         "summary": "Pops the first non-empty ZVSET among the keys.",
         "complexity": "O(K) + O(M*log(N)) where K is the number of provided keys, N being the number of elements in the sorted set, and M being the number of elements popped.",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -4,
         "function": "zvmpopCommand",
         "get_keys_function": "zvmpopGetKeys",

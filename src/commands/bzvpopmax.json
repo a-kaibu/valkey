@@ -3,7 +3,7 @@
         "summary": "Removes and returns the highest-vector member, blocking if empty.",
         "complexity": "O(log(N))",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -3,
         "function": "bzvpopmaxCommand",
         "command_flags": [

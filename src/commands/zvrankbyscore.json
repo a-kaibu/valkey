@@ -3,7 +3,7 @@
         "summary": "Returns the rank a vector score would take in a ZVSET, ordered from low to high.",
         "complexity": "O(log(N)) with N being the number of members in the sorted set.",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": 3,
         "function": "zvrankbyscoreCommand",
         "command_flags": [

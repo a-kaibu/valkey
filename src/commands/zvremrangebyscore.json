@@ -3,7 +3,7 @@
         "summary": "Removes members in a ZVSET vector score range.",
         "complexity": "O(log(N)+M)",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": 4,
         "function": "zvremrangebyscoreCommand",
         "command_flags": [

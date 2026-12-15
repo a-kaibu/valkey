@@ -3,7 +3,7 @@
         "summary": "Stores a ZVSET range into a destination key.",
         "complexity": "O(log(N)+M)",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -5,
         "function": "zvrangestoreCommand",
         "command_flags": [

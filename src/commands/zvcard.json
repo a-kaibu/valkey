@@ -3,7 +3,7 @@
         "summary": "Returns the number of members in a ZVSET.",
         "complexity": "O(1)",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": 2,
         "function": "zvcardCommand",
         "command_flags": [

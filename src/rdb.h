@@ -81,7 +81,7 @@ static const int RDB_VERSION_MAP[][2] = {
     {11, 0x070200},
     {80, 0x090000},
     {81, 0x090200},
-    {82, 0x090200},
+    {82, 0x090300},
 };
 
 /* Reserved range for foreign (unsupported, non-OSS) RDB format. */

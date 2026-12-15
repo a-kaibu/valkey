@@ -3,7 +3,7 @@
         "summary": "Removes and returns the lowest-vector member, blocking if empty.",
         "complexity": "O(log(N))",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -3,
         "function": "bzvpopminCommand",
         "command_flags": [

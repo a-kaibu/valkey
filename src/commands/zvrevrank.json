@@ -3,7 +3,7 @@
         "summary": "Returns the reverse rank of a member in a ZVSET.",
         "complexity": "O(log(N))",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -3,
         "function": "zvrevrankCommand",
         "command_flags": [

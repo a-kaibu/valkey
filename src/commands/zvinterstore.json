@@ -3,7 +3,7 @@
         "summary": "Stores the intersection of multiple ZVSETs.",
         "complexity": "O(N*K)",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "command_flags": [
             "WRITE",
             "DENYOOM"

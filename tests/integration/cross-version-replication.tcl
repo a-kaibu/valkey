@@ -168,7 +168,7 @@ start_server {tags {"repl needs:other-server external:skip"}} {
     }
 
     test "Old pre-ZVSET replica can't sync but doesn't prevent new replica from sync" {
-        if {[version_greater_or_equal $old_replica_version 9.2.0]} {
+        if {[version_greater_or_equal $old_replica_version 9.3.0]} {
             skip "Replica $old_replica_version does support ZVSET"
         }
         r flushall
@@ -189,7 +189,7 @@ start_server {tags {"repl needs:other-server external:skip"}} {
     }
 
     test "Replica with ZVSET support can full sync" {
-        if {![version_greater_or_equal $old_replica_version 9.2.0]} {
+        if {![version_greater_or_equal $old_replica_version 9.3.0]} {
             skip "Replica $old_replica_version doesn't support ZVSET"
         }
         r flushall

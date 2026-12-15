@@ -3,7 +3,7 @@
         "summary": "Returns members in a ZVSET vector score range, ordered from high to low.",
         "complexity": "O(log(N)+M)",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -4,
         "function": "zvrevrangebyscoreCommand",
         "command_flags": [

@@ -3,7 +3,7 @@
         "summary": "Iterates members in a ZVSET with their vector scores.",
         "complexity": "O(1) per call, O(N) for a full iteration.",
         "group": "sorted_set",
-        "since": "9.2.0",
+        "since": "9.3.0",
         "arity": -3,
         "function": "zvscanCommand",
         "command_flags": [
