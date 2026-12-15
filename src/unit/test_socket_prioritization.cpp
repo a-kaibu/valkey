@@ -14,7 +14,9 @@
 #include <sys/epoll.h>
 #endif
 
+#ifndef _Static_assert
 #define _Static_assert static_assert
+#endif
 extern "C" {
 #include "ae.h"
 #include "connection.h"
