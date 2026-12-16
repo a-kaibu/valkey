@@ -2333,7 +2333,7 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
          * If the result will immediately be converted to listpack, use the
          * cheaper unordered insertion because the tree layout is discarded. */
         size_t item_count = hashtableSize(dstzset->ht);
-        if (item_count > 0 && zsetCanUseListpack(item_count, maxelelen, totelelen)) {
+        if (item_count > 0) {
             hashtableIterator iter;
             hashtableInitIterator(&iter, dstzset->ht, 0);
 
