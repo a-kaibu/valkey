@@ -253,10 +253,12 @@ jobs:
                   if name not in ("unionstore", "interstore", "diffstore"):
                       continue
                   memory = {}
+                  memory_dst = f"zsetop:dst:memory:{name}"
+                  args = [memory_dst if x == "{dst}" else x for x in template]
                   for side in ("baseline", "optimized"):
-                      cli(side, "DEL", dst, check=False)
-                      cli(side, *template)
-                      memory[side] = int(cli(side, "MEMORY", "USAGE", dst))
+                      cli(side, "DEL", memory_dst, check=False)
+                      cli(side, *args)
+                      memory[side] = int(cli(side, "MEMORY", "USAGE", memory_dst))
                   print(f"| {name} memory | {memory['baseline']} | {memory['optimized']} | {memory['baseline'] / memory['optimized']:.3f}x |")
           finally:
               for side, pidfile in running:
