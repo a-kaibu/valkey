@@ -1,0 +1,255 @@
+name: ZSET setop validation
+
+on:
+  push:
+    branches:
+      - validation/zset-setop-linux
+  workflow_dispatch:
+
+concurrency:
+  group: zset-setop-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install clang-format 18
+        run: python3 -m pip install clang-format==18.1.8
+      - name: Check formatting
+        run: |
+          clang-format --version
+          clang-format --dry-run --Werror \
+            src/ordered_index.c \
+            src/ordered_index.h \
+            src/t_zset.c \
+            src/unit/test_ordered_index.cpp
+
+  linux-zset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
+      - name: Build
+        run: make -j4 all-with-unit-tests CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
+      - name: ZSET integration tests
+        run: ./runtest --single unit/type/zset --verbose --dump-logs
+      - name: Ordered-index unit tests
+        working-directory: src/unit
+        run: python3 ../../deps/gtest-parallel/gtest_parallel.py ./valkey-unit-gtests --timeout_per_test 300 --gtest_filter='OrderedIndexTest.*' --
+
+  sanitizer-zset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        sanitizer: [address, undefined]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
+      - name: Build
+        run: |
+          make_args=(-j4 all-with-unit-tests CC=${{ matrix.cc }} OPT=-O3 SANITIZER=${{ matrix.sanitizer }} SERVER_CFLAGS='-Werror')
+          if [ "${{ matrix.sanitizer }}" = undefined ]; then make_args+=(LUA_DEBUG=yes); fi
+          make "${make_args[@]}"
+      - name: ZSET integration tests
+        run: ./runtest --single unit/type/zset --verbose --dump-logs
+      - name: Ordered-index unit tests
+        working-directory: src/unit
+        run: python3 ../../deps/gtest-parallel/gtest_parallel.py ./valkey-unit-gtests --timeout_per_test 300 --gtest_filter='OrderedIndexTest.*' --
+
+  valgrind-zset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx valgrind pkg-config libgtest-dev libgmock-dev libzstd-dev
+      - name: Build
+        run: make -j4 valgrind all-with-unit-tests SERVER_CFLAGS='-Werror' BUILD_ZSTD=yes
+      - name: ZSET integration tests under valgrind
+        run: ./runtest --valgrind --no-latency --single unit/type/zset --verbose --clients 1 --timeout 2400 --dump-logs
+      - name: Ordered-index unit tests under valgrind
+        working-directory: src/unit
+        run: |
+          ../../deps/gtest-parallel/gtest-parallel valgrind -- \
+            --track-origins=yes \
+            --suppressions=../../src/valgrind.sup \
+            --show-reachable=no \
+            --show-possibly-lost=no \
+            --leak-check=full \
+            --log-file=err.%p.txt \
+            ./valkey-unit-gtests --valgrind --gtest_filter='OrderedIndexTest.*'
+          if grep -qlE '0x[0-9A-Fa-f]+:' err.*.txt 2>/dev/null; then
+            grep -lE '0x[0-9A-Fa-f]+:' err.*.txt | xargs cat
+            exit 1
+          fi
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
+      - name: Build
+        run: make -j4 all-with-unit-tests SERVER_CFLAGS='-Werror'
+      - name: Integration tests
+        run: ./runtest --verbose --tags -slow --dump-logs
+      - name: Full unit tests
+        run: make -C src test-unit
+
+  paired-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+      - name: Build optimized and baseline binaries
+        run: |
+          set -e
+          base_dir="$RUNNER_TEMP/zset-base"
+          git worktree add "$base_dir" b72ba78bf2a949655531e973d587b07e94a77969
+          make -j4 -C "$base_dir"
+          make -j4
+      - name: Run paired benchmark driver
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/zset-base" "$PWD" <<'PY'
+          import re
+          import statistics
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          base_dir = Path(sys.argv[1])
+          opt_dir = Path(sys.argv[2])
+          n = 30000
+          repeats = 8
+          ports = {"baseline": 26379, "optimized": 26380}
+          servers = {
+              "baseline": (base_dir / "src" / "valkey-server", base_dir / "src" / "valkey-cli"),
+              "optimized": (opt_dir / "src" / "valkey-server", opt_dir / "src" / "valkey-cli"),
+          }
+
+          def cli(side, *args, check=True):
+              cmd = [str(servers[side][1]), "-p", str(ports[side]), *map(str, args)]
+              return subprocess.run(cmd, check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+          def wait_ready(side):
+              deadline = time.time() + 20
+              while time.time() < deadline:
+                  try:
+                      if cli(side, "PING", check=False).strip() == "PONG":
+                          return
+                  except Exception:
+                      pass
+                  time.sleep(0.1)
+              raise RuntimeError(f"{side} server did not start")
+
+          running = []
+          try:
+              for side, (server, _cli) in servers.items():
+                  log = f"/tmp/zset-{side}.log"
+                  pidfile = f"/tmp/zset-{side}.pid"
+                  subprocess.run([
+                      str(server),
+                      "--port", str(ports[side]),
+                      "--bind", "127.0.0.1",
+                      "--save", "",
+                      "--appendonly", "no",
+                      "--daemonize", "yes",
+                      "--pidfile", pidfile,
+                      "--logfile", log,
+                  ], check=True)
+                  running.append((side, pidfile))
+                  wait_ready(side)
+
+              fill_script = """
+              local n = tonumber(ARGV[1])
+              for i = 0, n - 1 do
+                redis.call('zadd', KEYS[1], i, 'm' .. i)
+              end
+              for i = math.floor(n / 2), math.floor(3 * n / 2) - 1 do
+                redis.call('zadd', KEYS[2], i, 'm' .. i)
+              end
+              return 1
+              """
+              for side in servers:
+                  cli(side, "CONFIG", "SET", "zset-max-listpack-entries", "0")
+                  cli(side, "EVAL", fill_script, "2", "zsetop:src", "zsetop:other", str(n))
+
+              commands = [
+                  ("unionstore", ["ZUNIONSTORE", "{dst}", "2", "zsetop:src", "zsetop:other"]),
+                  ("interstore", ["ZINTERSTORE", "{dst}", "2", "zsetop:src", "zsetop:other"]),
+                  ("intercard", ["ZINTERCARD", "2", "zsetop:src", "zsetop:other"]),
+                  ("diffstore", ["ZDIFFSTORE", "{dst}", "2", "zsetop:src", "zsetop:other"]),
+                  ("rangestore", ["ZRANGESTORE", "{dst}", "zsetop:src", "0", "100"]),
+              ]
+
+              def measure(side, rep):
+                  cli(side, "CONFIG", "RESETSTAT")
+                  out = {}
+                  for name, template in commands:
+                      dst = f"zsetop:dst:{rep}:{name}"
+                      args = [dst if x == "{dst}" else x for x in template]
+                      cli(side, *args)
+                      cli(side, "DEL", dst)
+                  stats = cli(side, "INFO", "commandstats")
+                  for name, _template in commands:
+                      match = re.search(rf"cmdstat_{name}:calls=(\d+),usec=(\d+)", stats)
+                      if not match:
+                          raise RuntimeError(f"missing cmdstat_{name} on {side}: {stats}")
+                      calls = int(match.group(1))
+                      usec = int(match.group(2))
+                      out[name] = usec / calls
+                  return out
+
+              # Warm up both sides once, then alternate measurement order.
+              for side in ("baseline", "optimized"):
+                  measure(side, 0)
+              rows = {name: {"baseline": [], "optimized": []} for name, _ in commands}
+              for rep in range(1, repeats + 1):
+                  order = ("baseline", "optimized") if rep % 2 else ("optimized", "baseline")
+                  for side in order:
+                      result = measure(side, rep)
+                      for name, value in result.items():
+                          rows[name][side].append(value)
+
+              print("| case | baseline us/op | optimized us/op | baseline/optimized |")
+              print("|---|---:|---:|---:|")
+              for name, _template in commands:
+                  base = statistics.median(rows[name]["baseline"])
+                  opt = statistics.median(rows[name]["optimized"])
+                  print(f"| {name} | {base:.3f} | {opt:.3f} | {base / opt:.3f}x |")
+          finally:
+              for side, pidfile in running:
+                  try:
+                      cli(side, "SHUTDOWN", "NOSAVE", check=False)
+                  except Exception:
+                      pass
+          PY
