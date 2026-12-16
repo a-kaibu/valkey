@@ -4205,6 +4205,148 @@ start_server {tags {"zset" "cluster:skip"}} {
     }
 }
 
+start_server {tags {"zset" "cluster:skip"}} {
+    test {ZSET inter/diff with mixed listpack and btree encodings} {
+        r del zbt1{t} zbt2{t} zsmall{t} zlp{t} zlplarge{t} dst{t}
+        with_config zset-max-listpack-entries 0 {
+            r zadd zbt1{t} 1 a 2 shared 3 int 4 heavy
+            r zadd zbt2{t} 2 shared 3 int 5 other
+            r zadd zsmall{t} 1 x 2 y
+        }
+        with_config zset-max-listpack-entries 128 {
+            r zadd zlp{t} 4 shared 6 lp-only
+            r zadd zlplarge{t} 10 x 1 f01 2 f02 3 f03 4 f04
+        }
+        assert_encoding btree zbt1{t}
+        assert_encoding btree zbt2{t}
+        assert_encoding btree zsmall{t}
+        assert_encoding listpack zlp{t}
+        assert_encoding listpack zlplarge{t}
+
+        # The smallest inter input is btree encoded, so lookups into the other
+        # btree input use the packed-item path.
+        assert_equal {shared 4 int 6} [r zinter 2 zbt1{t} zbt2{t} withscores]
+        assert_equal 2 [r zintercard 2 zbt1{t} zbt2{t}]
+        assert_equal 1 [r zintercard 2 zbt1{t} zbt2{t} limit 1]
+        assert_equal 2 [r zinterstore dst{t} 2 zbt1{t} zbt2{t}]
+        assert_equal {shared 4 int 6} [r zrange dst{t} 0 -1 withscores]
+
+        # Diff iterates the first btree input while probing both btree and
+        # listpack inputs, covering packed and materialized lookup keys.
+        assert_equal {a 1 heavy 4} [r zdiff 2 zbt1{t} zbt2{t} withscores]
+        assert_equal {x 11} [r zinter 2 zsmall{t} zlplarge{t} withscores]
+    }
+
+    test {ZSET union with mixed encodings produces sorted aggregate results} {
+        r del zbt1{t} zbt2{t} zlp{t} dst{t}
+        with_config zset-max-listpack-entries 0 {
+            r zadd zbt1{t} 1 a 2 shared 3 int 4 heavy
+            r zadd zbt2{t} 2 shared 3 int 5 other
+        }
+        r zadd zlp{t} 4 shared 6 lp-only
+        assert_encoding btree zbt1{t}
+        assert_encoding btree zbt2{t}
+        assert_encoding listpack zlp{t}
+
+        set expected {a 1 heavy 4 other 5 int 6 lp-only 6 shared 8}
+        assert_equal $expected [r zunion 3 zbt1{t} zbt2{t} zlp{t} withscores]
+        assert_equal 6 [r zunionstore dst{t} 3 zbt1{t} zbt2{t} zlp{t}]
+        assert_equal $expected [r zrange dst{t} 0 -1 withscores]
+    }
+
+    test {ZSET union with a btree zset and an intset handles integer members} {
+        r del zintbt{t} iset{t} dst{t}
+        with_config zset-max-listpack-entries 0 {
+            r zadd zintbt{t} 1 1 2 2
+        }
+        r sadd iset{t} 1 3
+        assert_encoding btree zintbt{t}
+        assert_encoding intset iset{t}
+
+        set expected {3 1 1 2 2 2}
+        assert_equal $expected [r zunion 2 zintbt{t} iset{t} withscores]
+        assert_equal 3 [r zunionstore dst{t} 2 zintbt{t} iset{t}]
+        assert_equal $expected [r zrange dst{t} 0 -1 withscores]
+    }
+
+    test {ZSET large union result is deterministic across DEBUG RELOAD} {
+        r del zlarge1{t} zlarge2{t} zdst{t} zdst2{t}
+        set args1 {}
+        set args2 {}
+        for {set i 0} {$i < 240} {incr i} {
+            lappend args1 [expr {($i % 17) * 0.1}] [format m%04d $i]
+        }
+        for {set i 120} {$i < 360} {incr i} {
+            lappend args2 [expr {($i % 19) * 0.1}] [format m%04d $i]
+        }
+        with_config zset-max-listpack-entries 0 {
+            r zadd zlarge1{t} {*}$args1
+            r zadd zlarge2{t} {*}$args2
+        }
+        assert_encoding btree zlarge1{t}
+        assert_encoding btree zlarge2{t}
+
+        assert_equal 360 [r zunionstore zdst{t} 2 zlarge1{t} zlarge2{t} weights 0.7 1.3 aggregate sum]
+        assert_encoding btree zdst{t}
+        set digest [r debug digest-value zdst{t}]
+        set members [r zrange zdst{t} 0 -1 withscores]
+
+        r debug reload
+        assert_equal $digest [r debug digest-value zdst{t}]
+        assert_equal $members [r zrange zdst{t} 0 -1 withscores]
+
+        assert_equal 360 [r zunionstore zdst2{t} 2 zlarge1{t} zlarge2{t} weights 0.7 1.3 aggregate sum]
+        assert_equal $digest [r debug digest-value zdst2{t}]
+        assert_equal $members [r zrange zdst2{t} 0 -1 withscores]
+    }
+
+    start_server {tags {"external:skip"}} {
+        test {ZSET set operations replicate deterministically with different input encodings} {
+            set master [srv -1 client]
+            set replica [srv 0 client]
+            $replica slaveof [srv -1 host] [srv -1 port]
+            wait_for_condition 50 100 {
+                [status $replica master_link_status] eq {up}
+            } else {
+                fail "Replication not started."
+            }
+
+            # The store commands are replicated verbatim. Make the inputs btree
+            # encoded on the master but listpack encoded on the replica, so both
+            # lookup-key paths are exercised while the results must remain equal.
+            $master config set zset-max-listpack-entries 0
+            $replica config set zset-max-listpack-entries 512
+
+            set args1 {}
+            set args2 {}
+            for {set i 0} {$i < 240} {incr i} {
+                lappend args1 [expr {($i % 17) * 0.1}] [format rm%04d $i]
+            }
+            for {set i 120} {$i < 360} {incr i} {
+                lappend args2 [expr {($i % 19) * 0.1}] [format rm%04d $i]
+            }
+            $master zadd zrepl1{t} {*}$args1
+            $master zadd zrepl2{t} {*}$args2
+            wait_for_ofs_sync $master $replica
+
+            assert_equal btree [$master object encoding zrepl1{t}]
+            assert_equal btree [$master object encoding zrepl2{t}]
+            assert_equal listpack [$replica object encoding zrepl1{t}]
+            assert_equal listpack [$replica object encoding zrepl2{t}]
+
+            assert_equal 360 [$master zunionstore zreplunion{t} 2 zrepl1{t} zrepl2{t} weights 0.7 1.3 aggregate sum]
+            assert_equal 120 [$master zinterstore zreplinter{t} 2 zrepl1{t} zrepl2{t} weights 0.7 1.3 aggregate sum]
+            assert_equal 120 [$master zdiffstore zrepldiff{t} 2 zrepl1{t} zrepl2{t}]
+            wait_for_ofs_sync $master $replica
+
+            foreach key {zreplunion{t} zreplinter{t} zrepldiff{t}} {
+                assert_equal [$master debug digest-value $key] [$replica debug digest-value $key]
+                assert_equal [$master zrange $key 0 -1 withscores] [$replica zrange $key 0 -1 withscores]
+            }
+        }
+    }
+}
+
 start_server {tags {"zset" "needs:debug" "external:skip"} overrides {save ""}} {
     proc zset_fill_fixed {key n} {
         r eval {
