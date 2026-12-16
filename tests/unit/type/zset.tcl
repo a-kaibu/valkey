@@ -4299,6 +4299,52 @@ start_server {tags {"zset" "cluster:skip"}} {
         assert_equal $digest [r debug digest-value zdst2{t}]
         assert_equal $members [r zrange zdst2{t} 0 -1 withscores]
     }
+
+    start_server {tags {"external:skip"}} {
+        test {ZSET set operations replicate deterministically with different input encodings} {
+            set master [srv -1 client]
+            set replica [srv 0 client]
+            $replica slaveof [srv -1 host] [srv -1 port]
+            wait_for_condition 50 100 {
+                [status $replica master_link_status] eq {up}
+            } else {
+                fail "Replication not started."
+            }
+
+            # The store commands are replicated verbatim. Make the inputs btree
+            # encoded on the master but listpack encoded on the replica, so both
+            # lookup-key paths are exercised while the results must remain equal.
+            $master config set zset-max-listpack-entries 0
+            $replica config set zset-max-listpack-entries 512
+
+            set args1 {}
+            set args2 {}
+            for {set i 0} {$i < 240} {incr i} {
+                lappend args1 [expr {($i % 17) * 0.1}] [format rm%04d $i]
+            }
+            for {set i 120} {$i < 360} {incr i} {
+                lappend args2 [expr {($i % 19) * 0.1}] [format rm%04d $i]
+            }
+            $master zadd zrepl1{t} {*}$args1
+            $master zadd zrepl2{t} {*}$args2
+            wait_for_ofs_sync $master $replica
+
+            assert_equal btree [$master object encoding zrepl1{t}]
+            assert_equal btree [$master object encoding zrepl2{t}]
+            assert_equal listpack [$replica object encoding zrepl1{t}]
+            assert_equal listpack [$replica object encoding zrepl2{t}]
+
+            assert_equal 360 [$master zunionstore zreplunion{t} 2 zrepl1{t} zrepl2{t} weights 0.7 1.3 aggregate sum]
+            assert_equal 120 [$master zinterstore zreplinter{t} 2 zrepl1{t} zrepl2{t} weights 0.7 1.3 aggregate sum]
+            assert_equal 120 [$master zdiffstore zrepldiff{t} 2 zrepl1{t} zrepl2{t}]
+            wait_for_ofs_sync $master $replica
+
+            foreach key {zreplunion{t} zreplinter{t} zrepldiff{t}} {
+                assert_equal [$master debug digest-value $key] [$replica debug digest-value $key]
+                assert_equal [$master zrange $key 0 -1 withscores] [$replica zrange $key 0 -1 withscores]
+            }
+        }
+    }
 }
 
 start_server {tags {"zset" "needs:debug" "external:skip"} overrides {save ""}} {
