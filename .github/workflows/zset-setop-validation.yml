@@ -246,6 +246,18 @@ jobs:
                   base = statistics.median(rows[name]["baseline"])
                   opt = statistics.median(rows[name]["optimized"])
                   print(f"| {name} | {base:.3f} | {opt:.3f} | {base / opt:.3f}x |")
+
+              print("\n| result | baseline bytes | optimized bytes | baseline/optimized |")
+              print("|---|---:|---:|---:|")
+              for name, template in commands:
+                  if name not in ("unionstore", "interstore", "diffstore"):
+                      continue
+                  memory = {}
+                  for side in ("baseline", "optimized"):
+                      cli(side, "DEL", dst, check=False)
+                      cli(side, *template)
+                      memory[side] = int(cli(side, "MEMORY", "USAGE", dst))
+                  print(f"| {name} memory | {memory['baseline']} | {memory['optimized']} | {memory['baseline'] / memory['optimized']:.3f}x |")
           finally:
               for side, pidfile in running:
                   try:
