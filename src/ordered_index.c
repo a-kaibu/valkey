@@ -141,20 +141,6 @@ OrderedIndexItem *orderedIndexInsertItem(OrderedIndex *oi, OrderedIndexItem *ite
     return (OrderedIndexItem *)fbtreeInsert((fbtreeIndex *)oi, (sds)item);
 }
 
-static int orderedIndexCompareItemPointers(const void *a, const void *b) {
-    const_sds item_a = (const_sds) * (OrderedIndexItem *const *)a;
-    const_sds item_b = (const_sds) * (OrderedIndexItem *const *)b;
-    return sdscmp(item_a, item_b);
-}
-
-void orderedIndexInsertItems(OrderedIndex *oi, OrderedIndexItem **items, size_t count) {
-    if (count == 0) return;
-    qsort(items, count, sizeof(*items), orderedIndexCompareItemPointers);
-    for (size_t i = 0; i < count; i++) {
-        orderedIndexInsertItem(oi, items[i]);
-    }
-}
-
 /* ==========================================================================
  * Range Deletes
  * ========================================================================== */
