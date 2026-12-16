@@ -816,6 +816,13 @@ void zsetConvertAndExpand(robj *zobj, int encoding, unsigned long cap) {
     }
 }
 
+/* Return true when a zset with the given cardinality and element sizes can be
+ * represented as a listpack. */
+static int zsetCanUseListpack(size_t len, size_t maxelelen, size_t totelelen) {
+    return len <= server.zset_max_listpack_entries &&
+           maxelelen <= server.zset_max_listpack_value && lpSafeToAdd(NULL, totelelen);
+}
+
 /* Convert the sorted set object into a listpack if it is not already a listpack
  * and if the number of elements and the maximum element size and total elements size
  * are within the expected ranges. */
@@ -823,8 +830,7 @@ void zsetConvertToListpackIfNeeded(robj *zobj, size_t maxelelen, size_t totelele
     if (zobj->encoding == OBJ_ENCODING_LISTPACK) return;
     zset *zset = objectGetVal(zobj);
 
-    if (orderedIndexLength(zset->oi) <= server.zset_max_listpack_entries &&
-        maxelelen <= server.zset_max_listpack_value && lpSafeToAdd(NULL, totelelen)) {
+    if (zsetCanUseListpack(orderedIndexLength(zset->oi), maxelelen, totelelen)) {
         zsetConvert(zobj, OBJ_ENCODING_LISTPACK);
     }
 }
@@ -2319,13 +2325,25 @@ static void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIn
             zuiClearIterator(&src[i]);
         }
 
-        /* Step 2: Insert all detached items into the ordered index in sorted
-         * order, so the tree can use its ordered-insert fast paths. The
-         * temporary pointer array costs O(result cardinality), but inserting
-         * in order also produces densely packed leaves and reduces the final
-         * tree memory. */
+        /* Step 2: Insert all detached items into the ordered index. If the
+         * result will remain btree encoded, insert it in sorted order so the
+         * tree can use its ordered-insert fast paths. The temporary pointer
+         * array costs O(result cardinality), but inserting in order also
+         * produces densely packed leaves and reduces the final tree memory.
+         * If the result will immediately be converted to listpack, use the
+         * cheaper unordered insertion because the tree layout is discarded. */
         size_t item_count = hashtableSize(dstzset->ht);
-        if (item_count > 0) {
+        if (item_count > 0 && zsetCanUseListpack(item_count, maxelelen, totelelen)) {
+            hashtableIterator iter;
+            hashtableInitIterator(&iter, dstzset->ht, 0);
+
+            void *next;
+            while (hashtableNext(&iter, &next)) {
+                OrderedIndexItem *node = next;
+                orderedIndexInsertItem(dstzset->oi, node);
+            }
+            hashtableCleanupIterator(&iter);
+        } else if (item_count > 0) {
             OrderedIndexItem **items = zmalloc(sizeof(*items) * item_count);
             hashtableIterator iter;
             hashtableInitIterator(&iter, dstzset->ht, 0);
