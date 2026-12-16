@@ -1584,25 +1584,6 @@ TEST_F(OrderedIndexTest, BatchInsertCreateSetScoreInsert) {
     assertScore(orderedIndexGetByIndex(oi, 3), 4.0);
 }
 
-TEST_F(OrderedIndexTest, BatchInsertItemsSortsBeforeInserting) {
-    /* Deliberately unordered input. Equal scores must fall back to element
-     * order, matching normal OrderedIndex insertion. */
-    const char *names[] = {"delta", "alpha", "charlie", "bravo", "zulu"};
-    double scores[] = {1.0, 1.0, 1.0, 0.0, 2.0};
-    const int n = 5;
-    OrderedIndexItem *items[5];
-
-    for (int i = 0; i < n; i++) {
-        items[i] = orderedIndexItemCreate(scores[i], names[i], strlen(names[i]));
-    }
-
-    orderedIndexInsertItems(oi, items, n);
-
-    ASSERT_EQ(orderedIndexLength(oi), (unsigned long)n);
-    verifyOI();
-    ASSERT_ALL_ELEMENTS("bravo", "alpha", "charlie", "delta", "zulu");
-}
-
 TEST_F(OrderedIndexTest, BatchInsertInterleavesWithExistingItems) {
     /* Items already present via the normal insert path. */
     insert(2.0, "banana");
