@@ -36,7 +36,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc, clang]
+        include:
+          - cc: gcc
+            cxx: g++
+          - cc: clang
+            cxx: clang++
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install dependencies
@@ -45,8 +49,8 @@ jobs:
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
         run: |
-          make -j4 all CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
-          make -C src valkey-unit-gtests CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
+          make -j4 all CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} SERVER_CFLAGS='-Werror'
+          make -C src valkey-unit-gtests CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} SERVER_CFLAGS='-Werror'
       - name: ZSET integration tests
         run: ./runtest --single unit/type/zset --verbose --dump-logs
       - name: Ordered-index unit tests
@@ -59,8 +63,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc, clang]
-        sanitizer: [address, undefined]
+        include:
+          - cc: gcc
+            cxx: g++
+            sanitizer: address
+          - cc: gcc
+            cxx: g++
+            sanitizer: undefined
+          - cc: clang
+            cxx: clang++
+            sanitizer: address
+          - cc: clang
+            cxx: clang++
+            sanitizer: undefined
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Install dependencies
@@ -69,7 +84,7 @@ jobs:
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
         run: |
-          make_args=(-j4 all CC=${{ matrix.cc }} OPT=-O3 SANITIZER=${{ matrix.sanitizer }} SERVER_CFLAGS='-Werror')
+          make_args=(-j4 all CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} OPT=-O3 SANITIZER=${{ matrix.sanitizer }} SERVER_CFLAGS='-Werror')
           if [ "${{ matrix.sanitizer }}" = undefined ]; then make_args+=(LUA_DEBUG=yes); fi
           make "${make_args[@]}"
           unit_args=("${make_args[@]}")
