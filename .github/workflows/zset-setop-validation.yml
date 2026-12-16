@@ -44,7 +44,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
-        run: make -j4 all-with-unit-tests CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
+        run: |
+          make -j4 all CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
+          make -C src valkey-unit-gtests CC=${{ matrix.cc }} SERVER_CFLAGS='-Werror'
       - name: ZSET integration tests
         run: ./runtest --single unit/type/zset --verbose --dump-logs
       - name: Ordered-index unit tests
@@ -67,9 +69,12 @@ jobs:
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
         run: |
-          make_args=(-j4 all-with-unit-tests CC=${{ matrix.cc }} OPT=-O3 SANITIZER=${{ matrix.sanitizer }} SERVER_CFLAGS='-Werror')
+          make_args=(-j4 all CC=${{ matrix.cc }} OPT=-O3 SANITIZER=${{ matrix.sanitizer }} SERVER_CFLAGS='-Werror')
           if [ "${{ matrix.sanitizer }}" = undefined ]; then make_args+=(LUA_DEBUG=yes); fi
           make "${make_args[@]}"
+          unit_args=("${make_args[@]}")
+          unit_args[1]=valkey-unit-gtests
+          make -C src "${unit_args[@]}"
       - name: ZSET integration tests
         run: ./runtest --single unit/type/zset --verbose --dump-logs
       - name: Ordered-index unit tests
@@ -86,7 +91,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tcl8.6 tclx valgrind pkg-config libgtest-dev libgmock-dev libzstd-dev
       - name: Build
-        run: make -j4 valgrind all-with-unit-tests SERVER_CFLAGS='-Werror' BUILD_ZSTD=yes
+        run: |
+          make -j4 all SERVER_CFLAGS='-Werror' BUILD_ZSTD=yes OPTIMIZATION=-O0 MALLOC=libc
+          make -C src valkey-unit-gtests SERVER_CFLAGS='-Werror' BUILD_ZSTD=yes OPTIMIZATION=-O0 MALLOC=libc
       - name: ZSET integration tests under valgrind
         run: ./runtest --valgrind --no-latency --single unit/type/zset --verbose --clients 1 --timeout 2400 --dump-logs
       - name: Ordered-index unit tests under valgrind
@@ -115,7 +122,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
-        run: make -j4 all-with-unit-tests SERVER_CFLAGS='-Werror'
+        run: |
+          make -j4 all SERVER_CFLAGS='-Werror'
+          make -C src valkey-unit-gtests SERVER_CFLAGS='-Werror'
       - name: Integration tests
         run: ./runtest --verbose --tags -slow --dump-logs
       - name: Full unit tests
