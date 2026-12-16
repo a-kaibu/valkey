@@ -221,9 +221,9 @@ jobs:
                       cli(side, "DEL", dst)
                   stats = cli(side, "INFO", "commandstats")
                   for name, _template in commands:
-                      match = re.search(rf"cmdstat_{name}:calls=(\d+),usec=(\d+)", stats)
+                      match = re.search(rf"cmdstat_z{name}:calls=(\d+),usec=(\d+)", stats)
                       if not match:
-                          raise RuntimeError(f"missing cmdstat_{name} on {side}: {stats}")
+                          raise RuntimeError(f"missing cmdstat_z{name} on {side}: {stats}")
                       calls = int(match.group(1))
                       usec = int(match.group(2))
                       out[name] = usec / calls
