@@ -49,8 +49,8 @@ jobs:
           sudo apt-get install -y tcl8.6 tclx pkg-config libgtest-dev libgmock-dev
       - name: Build
         run: |
-          make -j4 all CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} SERVER_CFLAGS='-Werror'
-          make -C src valkey-unit-gtests CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} SERVER_CFLAGS='-Werror'
+          make -j4 all CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} OPT=-O3 SERVER_CFLAGS='-Werror'
+          make -C src valkey-unit-gtests CC=${{ matrix.cc }} CXX=${{ matrix.cxx }} OPT=-O3 SERVER_CFLAGS='-Werror'
       - name: ZSET integration tests
         run: ./runtest --single unit/type/zset --verbose --dump-logs
       - name: Ordered-index unit tests
@@ -173,7 +173,7 @@ jobs:
           base_dir = Path(sys.argv[1])
           opt_dir = Path(sys.argv[2])
           n = 30000
-          repeats = 8
+          repeats = 30
           ports = {"baseline": 26379, "optimized": 26380}
           servers = {
               "baseline": (base_dir / "src" / "valkey-server", base_dir / "src" / "valkey-cli"),
@@ -264,12 +264,13 @@ jobs:
                       for name, value in result.items():
                           rows[name][side].append(value)
 
-              print("| case | baseline us/op | optimized us/op | baseline/optimized |")
-              print("|---|---:|---:|---:|")
+              print("| case | baseline us/op | optimized us/op | baseline/optimized | paired min/max |")
+              print("|---|---:|---:|---:|---:|")
               for name, _template in commands:
                   base = statistics.median(rows[name]["baseline"])
                   opt = statistics.median(rows[name]["optimized"])
-                  print(f"| {name} | {base:.3f} | {opt:.3f} | {base / opt:.3f}x |")
+                  ratios = [b / o for b, o in zip(rows[name]["baseline"], rows[name]["optimized"])]
+                  print(f"| {name} | {base:.3f} | {opt:.3f} | {base / opt:.3f}x | {min(ratios):.3f}/{max(ratios):.3f} |")
 
               print("\n| result | baseline bytes | optimized bytes | baseline/optimized |")
               print("|---|---:|---:|---:|")
